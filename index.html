@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>i-a | Conteo de chutes a puerta</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="header">
+        <p class="eyebrow">i-a</p>
+        <h1>Conteo de chutes a puerta</h1>
+        <p class="subtitle">
+          Carga un video de un partido y reproduce para detectar chutes a puerta automáticamente.
+        </p>
+      </header>
+
+      <main class="layout">
+        <section class="panel video-panel">
+          <div class="panel-header">
+            <h2>Video</h2>
+            <label class="upload-btn" for="video-input">
+              Cargar video
+              <input id="video-input" type="file" accept="video/*" />
+            </label>
+          </div>
+
+          <div class="video-wrap">
+            <video id="video" controls playsinline>
+              Tu navegador no soporta la reproducción de video.
+            </video>
+            <div id="video-empty" class="video-empty">
+              <p>Selecciona un archivo de video para comenzar.</p>
+            </div>
+          </div>
+
+          <p id="video-name" class="video-name">Ningún video cargado.</p>
+        </section>
+
+        <section class="panel stats-panel">
+          <h2>Detección</h2>
+
+          <div class="counter-card">
+            <p class="counter-label">Chutes a puerta</p>
+            <p id="shot-count" class="counter-value">0</p>
+          </div>
+
+          <div class="counter-card possession-card">
+            <p class="counter-label">Posesión del balón</p>
+            <div class="possession-row">
+              <span class="possession-swatch" id="poss-a-color"></span>
+              <span class="possession-team">Equipo 1</span>
+              <span class="possession-value" id="poss-a">0% (0:00)</span>
+            </div>
+            <div class="possession-row">
+              <span class="possession-swatch" id="poss-b-color"></span>
+              <span class="possession-team">Equipo 2</span>
+              <span class="possession-value" id="poss-b">0% (0:00)</span>
+            </div>
+            <div class="possession-bar">
+              <div class="possession-bar-a" id="poss-bar-a"></div>
+            </div>
+            <p class="sensitivity-hint" id="possession-current">Sin posesión asignada</p>
+          </div>
+
+          <div class="status-row">
+            <span class="status-label">Estado</span>
+            <span id="status" class="status-pill status-idle">En espera</span>
+          </div>
+
+          <div class="controls">
+            <button id="toggle-detection" class="btn primary" type="button">
+              Iniciar detección
+            </button>
+            <button id="reset-count" class="btn" type="button">
+              Reiniciar contador
+            </button>
+          </div>
+
+          <div class="manual">
+            <p class="manual-label">Ajuste manual</p>
+            <div class="manual-actions">
+              <button id="manual-add" class="btn small" type="button">+1 chute</button>
+              <button id="manual-sub" class="btn small" type="button">-1</button>
+            </div>
+          </div>
+
+          <div class="sensitivity">
+            <div class="sensitivity-header">
+              <label class="manual-label" for="sensitivity">Sensibilidad automática</label>
+              <span id="sensitivity-value" class="sensitivity-value">3.4</span>
+            </div>
+            <input id="sensitivity" type="range" min="1.5" max="6" step="0.1" value="3.4" />
+            <p class="sensitivity-hint">Más baja = detecta más (puede contar pases). Más alta = solo picos fuertes cerca del área.</p>
+          </div>
+
+          <div class="log">
+            <div class="log-header">
+              <h3>Eventos</h3>
+              <span id="event-count" class="event-count">0 eventos</span>
+            </div>
+            <ul id="event-list" class="event-list">
+              <li class="event-empty">Los chutes detectados aparecerán aquí.</li>
+            </ul>
+          </div>
+
+          <p class="note">
+            Nota: detección automática (v3) con modelo <strong>YOLO11 especializado en detección de balón</strong>
+            (ONNX) para localizar el balón pequeño y contar cuando su trayectoria va rápido hacia una portería
+            (cámara TV lateral), e incluye una estimación de la posesión por equipo según el color de camiseta
+            del jugador más cercano al balón. Requiere internet para cargar modelo/WASM la primera vez. Si no detecta el balón,
+            usa +1/-1 para corregir. Ajusta la sensibilidad para cambiar velocidad/confianza mínima.
+          </p>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,21 @@
+{
+  "name": "i-a",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Analiza video de un partido y cuenta automáticamente los chutes a puerta durante la reproducción.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3",
+    "vite": "^6.2.0"
+  },
+  "dependencies": {
+    "@tensorflow-models/coco-ssd": "^2.2.3",
+    "@tensorflow/tfjs": "^4.22.0",
+    "onnxruntime-web": "^1.31.1"
+  }
+}
