@@ -60,7 +60,30 @@
             <div class="possession-bar">
               <div class="possession-bar-a" id="poss-bar-a"></div>
             </div>
+            <div class="possession-changes">
+              <p class="counter-label">Cambios de posesión</p>
+              <div class="possession-row">
+                <span class="possession-swatch" id="poss-changes-a-color"></span>
+                <span class="possession-team">Equipo 1</span>
+                <span class="possession-value" id="poss-changes-a">0</span>
+              </div>
+              <div class="possession-row">
+                <span class="possession-swatch" id="poss-changes-b-color"></span>
+                <span class="possession-team">Equipo 2</span>
+                <span class="possession-value" id="poss-changes-b">0</span>
+              </div>
+            </div>
             <p class="sensitivity-hint" id="possession-current">Sin posesión asignada</p>
+          </div>
+
+          <div class="log possession-log">
+            <div class="log-header">
+              <h3>Posesiones</h3>
+              <span id="possession-list-count" class="event-count">0 posesiones</span>
+            </div>
+            <ul id="possession-list" class="event-list">
+              <li class="event-empty">Las posesiones detectadas aparecerán aquí.</li>
+            </ul>
           </div>
 
           <div class="status-row">
@@ -77,14 +100,6 @@
             </button>
           </div>
 
-          <div class="manual">
-            <p class="manual-label">Ajuste manual</p>
-            <div class="manual-actions">
-              <button id="manual-add" class="btn small" type="button">+1 chute</button>
-              <button id="manual-sub" class="btn small" type="button">-1</button>
-            </div>
-          </div>
-
           <div class="sensitivity">
             <div class="sensitivity-header">
               <label class="manual-label" for="sensitivity">Sensibilidad automática</label>
@@ -94,23 +109,6 @@
             <p class="sensitivity-hint">Más baja = detecta más (puede contar pases). Más alta = solo picos fuertes cerca del área.</p>
           </div>
 
-          <div class="log">
-            <div class="log-header">
-              <h3>Eventos</h3>
-              <span id="event-count" class="event-count">0 eventos</span>
-            </div>
-            <ul id="event-list" class="event-list">
-              <li class="event-empty">Los chutes detectados aparecerán aquí.</li>
-            </ul>
-          </div>
-
-          <p class="note">
-            Nota: detección automática (v3) con modelo <strong>YOLO11 especializado en detección de balón</strong>
-            (ONNX) para localizar el balón pequeño y contar cuando su trayectoria va rápido hacia una portería
-            (cámara TV lateral), e incluye una estimación de la posesión por equipo según el color de camiseta
-            del jugador más cercano al balón. Requiere internet para cargar modelo/WASM la primera vez. Si no detecta el balón,
-            usa +1/-1 para corregir. Ajusta la sensibilidad para cambiar velocidad/confianza mínima.
-          </p>
         </section>
       </main>
     </div>

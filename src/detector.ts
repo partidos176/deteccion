@@ -21,6 +21,8 @@ export interface ShotDetector {
   reset(): void;
   getStatus?(): string;
   getPossession?(): PossessionState | null;
+  /** Asigna la posesión a un equipo (0 = Equipo 1, 1 = Equipo 2) y cuenta el cambio. */
+  setPossession?(team: 0 | 1, currentTime: number): void;
 }
 
 /** Accumulated ball possession by inferred team (jersey colour clusters). */
@@ -31,6 +33,21 @@ export interface PossessionState {
   current: 0 | 1 | null;
   colorA: [number, number, number] | null;
   colorB: [number, number, number] | null;
+  /** How many times each team gained possession (0 = Equipo 1, 1 = Equipo 2). */
+  aChanges: number;
+  bChanges: number;
+  /** Video time of the last registered possession change, if any. */
+  lastChangeAt: number | null;
+  /** Listado de posesiones en orden cronológico. */
+  segments: PossessionSegment[];
+}
+
+/** Un periodo continuo de posesión de un equipo (tiempos de vídeo en segundos). */
+export interface PossessionSegment {
+  team: 0 | 1;
+  start: number;
+  /** null mientras la posesión sigue en curso. */
+  end: number | null;
 }
 
 type BallSample = {
@@ -111,14 +128,21 @@ class WorkerChannel {
       this.loadWaiter = { resolve, reject };
       this.worker!.postMessage({ type: "load", role: this.role });
     });
-    // A hung load must not wedge detection forever.
+    // Los modelos (~26 MB) y el WASM (~15 MB) se descargan la primera vez:
+    // hay que dar margen a conexiones lentas antes de darlos por fallidos.
+    let timeoutId: ReturnType<typeof setTimeout>;
     const timeout = new Promise<never>((_, reject) => {
-      setTimeout(() => reject(new Error("Tiempo de espera cargando el modelo")), 45000);
+      timeoutId = setTimeout(
+        () => reject(new Error("Tiempo de espera cargando el modelo (>90 s)")),
+        90000,
+      );
     });
-    this.loading = Promise.race([loadPromise, timeout]).catch((err: unknown) => {
-      this.discard();
-      throw err instanceof Error ? err : new Error(String(err));
-    });
+    this.loading = Promise.race([loadPromise, timeout])
+      .catch((err: unknown) => {
+        this.discard();
+        throw err instanceof Error ? err : new Error(String(err));
+      })
+      .finally(() => clearTimeout(timeoutId));
     return this.loading;
   }
 
@@ -209,73 +233,10 @@ class WorkerChannel {
 }
 
 const ballChannel = new WorkerChannel("ball");
-
-/**
- * Single-use player worker: create, load, run one frame, terminate.
- * A persistent player worker repeatedly wedges after a few inferences
- * in this environment (while its first runs always succeed), and a
- * fresh worker per player analysis avoids that in the background
- * without touching the steady ball worker.
- */
-function runPlayersOnce(
-  bitmap: ImageBitmap,
-  videoW: number,
-  videoH: number,
-  confThreshold: number,
-): Promise<FrameResult> {
-  return new Promise<FrameResult>((resolve, reject) => {
-    const worker = new Worker(new URL("./ball.worker.ts", import.meta.url), {
-      type: "module",
-    });
-    let settled = false;
-    let sent = false;
-    const finish = (fn: (v: never) => void, value: never) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (!sent) {
-        try {
-          bitmap.close();
-        } catch {
-          // already transferred/closed
-        }
-      }
-      worker.terminate();
-      fn(value);
-    };
-    const timer = setTimeout(
-      () => finish(reject, new Error("Tiempo de espera en jugadores") as never),
-      20000,
-    );
-    worker.onmessage = (event: MessageEvent) => {
-      const msg = event.data as {
-        type?: string;
-        detections?: WorkerDetection[];
-        maxBallConf?: number;
-        persons?: WorkerPerson[];
-        message?: string;
-      };
-      if (msg.type === "ready") {
-        sent = true;
-        worker.postMessage(
-          { type: "frame", id: 1, bitmap, videoW, videoH, confThreshold },
-          [bitmap],
-        );
-      } else if (msg.type === "result") {
-        finish(resolve, {
-          detections: msg.detections ?? [],
-          maxBallConf: msg.maxBallConf ?? 0,
-          persons: msg.persons,
-        } as never);
-      } else if (msg.type === "error") {
-        finish(reject, new Error(msg.message ?? "Worker error") as never);
-      }
-    };
-    worker.onerror = () =>
-      finish(reject, new Error("Error en el worker de jugadores") as never);
-    worker.postMessage({ type: "load", role: "players" });
-  });
-}
+// Persistente: recrear un worker por fotograma obligaba a recargar el modelo
+// de jugadores (~13 MB) en cada análisis, dejando la detección bloqueada. Si
+// se atasca, runFrame() descarta solo este canal y se recrea en la próxima.
+const playerChannel = new WorkerChannel("players", 25000);
 
 /**
  * Ball detector: YOLO11 (ball) and YOLOv8 (players) ONNX models run in
@@ -289,17 +250,23 @@ export class BallShotDetector implements ShotDetector {
   private lastTriggerTime = -Infinity;
   private lastAnalysisAt = -1;
   private inFlight = false;
-  private status = "Cargando modelo de balón...";
+  private status = "Cargando modelos (balón y jugadores)...";
   private fallbackCanvas: HTMLCanvasElement;
   // Possession tracking (jersey-colour teams).
-  private frameCounter = 0;
   private teamSeconds: [number, number] = [0, 0];
   private possessionTeam: 0 | 1 | null = null;
   private pendingTeam: 0 | 1 | null = null;
   private pendingCount = 0;
+  /** possessionChanges[0] = veces que el Equipo 1 se quedó con el balón; [1] = Equipo 2. */
+  private possessionChanges: [number, number] = [0, 0];
   private centroidA: [number, number, number] | null = null;
   private centroidB: [number, number, number] | null = null;
   private lastPossessionAt: number | null = null;
+  private lastChangeAt: number | null = null;
+  private badCalibrationFrames = 0;
+  /** Última posición conocida del balón, para no perder la posesión en huecos de detección. */
+  private lastBallPos: { x: number; y: number; time: number } | null = null;
+  private segments: PossessionSegment[] = [];
 
   constructor(
     private options: {
@@ -312,18 +279,17 @@ export class BallShotDetector implements ShotDetector {
   }
 
   async init(): Promise<void> {
-    if (ballChannel.ready) return;
+    if (ballChannel.ready && playerChannel.ready) return;
     if (this.loading) return this.loading;
     this.loading = (async () => {
       try {
-        this.status = "Cargando modelo YOLO11 (balón)...";
-        await ballChannel.load();
-        this.status = "Modelo listo (buscando balón...)";
+        this.status = "Cargando modelos locales (balón y jugadores)...";
+        await Promise.all([ballChannel.load(), playerChannel.load()]);
+        this.status = "Modelos listos (detectando...)";
       } catch (err) {
         const msg = err instanceof Error ? err.message : "Error cargando modelo";
-        this.status = `Error modelo: ${msg}`;
-        // Allow retrying on the next click instead of returning the same
-        // rejected promise forever.
+        this.status = `Error modelo: ${msg} · revisa conexión y reintenta`;
+        // Permite reintentar al volver a pulsar "Iniciar detección".
         this.loading = null;
         throw err;
       }
@@ -346,15 +312,23 @@ export class BallShotDetector implements ShotDetector {
       void this.init().catch(() => undefined);
       return null;
     }
-    if (currentTime - this.lastTriggerTime < this.options.cooldownSeconds) return null;
-    // Inference is expensive; throttle and serialize (one frame in flight).
-    if (this.inFlight) return null;
+    // Si el worker de jugadores se descartó tras un bloqueo, se recrea.
+    if (!playerChannel.ready) {
+      void playerChannel.load().catch(() => undefined);
+    }
     // Backward seek/loop: forget stale timing and samples.
     if (currentTime < this.lastAnalysisAt - 0.5) {
       this.lastAnalysisAt = -1;
       this.samples = [];
       this.lastPossessionAt = null;
+      this.lastBallPos = null;
+      this.segments = this.segments.filter((s) => s.start <= currentTime);
     }
+    // El tiempo de posesión avanza con el vídeo incluso durante el
+    // enfriamiento de chutes o si un fotograma no se puede analizar.
+    this.accruePossessionTime(currentTime);
+    // Inference is expensive; throttle and serialize (one frame in flight).
+    if (this.inFlight) return null;
     if (currentTime - this.lastAnalysisAt < 0.45) return null;
     if (!video.videoWidth || !video.videoHeight) return null;
     this.lastAnalysisAt = currentTime;
@@ -363,30 +337,42 @@ export class BallShotDetector implements ShotDetector {
     try {
       const vw = video.videoWidth;
       const vh = video.videoHeight;
-      // Players only every 3rd analysis (possession does not need every
-      // frame); runs in parallel in a fresh single-use worker.
-      const includePlayers = this.frameCounter++ % 3 === 0;
-
-      // Capture frame(s). Capturing the video twice via createImageBitmap
-      // can stall indefinitely, which would wedge the whole analysis, so
-      // when both workers need a copy we snapshot the video onto a canvas
-      // once and derive both bitmaps from it.
-      let ballBitmap: ImageBitmap;
-      let playerBitmap: ImageBitmap | null = null;
-      if (includePlayers) {
-        [ballBitmap, playerBitmap] = await captureFramePair(video, this.fallbackCanvas);
-      } else {
-        ballBitmap = await captureFrame(video, this.fallbackCanvas);
-      }
+      // Los jugadores se analizan en CADA muestra: el vídeo avanza mientras
+      // se infiere, así que saltarse fotogramas deja huecos de varios
+      // segundos donde los cambios de posesión pasan sin registrarse.
+      const [ballBitmap, playerBitmap] = await captureFramePair(video, this.fallbackCanvas);
       const ballPromise = ballChannel.runFrame(ballBitmap, vw, vh, this.options.confThreshold);
-      const playerPromise = playerBitmap
-        ? runPlayersOnce(playerBitmap, vw, vh, this.options.confThreshold)
-        : null;
+      const playerPromise = playerChannel.ready
+        ? playerChannel.runFrame(playerBitmap, vw, vh, 0.35)
+        : (playerBitmap.close(), null);
 
       const [ballSettled, playerSettled] = await Promise.allSettled([
         ballPromise,
         ...(playerPromise ? [playerPromise] : []),
       ]);
+
+      // Aunque falle el modelo del balón, el de jugadores puede habernos
+      // dado la posesión: se aprovecha con la última posición conocida.
+      const persons =
+        playerSettled?.status === "fulfilled" ? playerSettled.value.persons : undefined;
+      const result = ballSettled.status === "fulfilled" ? ballSettled.value : null;
+      const best = result
+        ? [...result.detections].sort((a, b) => b.score - a.score)[0]
+        : undefined;
+
+      if (best) {
+        this.lastBallPos = { x: best.x, y: best.y, time: currentTime };
+      }
+      // Si el balón no se detecta, se reutiliza su última posición conocida
+      // (hasta 3 s) para no interrumpir el seguimiento de la posesión.
+      const ballForPossession =
+        best ??
+        (this.lastBallPos && currentTime - this.lastBallPos.time <= 3.0
+          ? this.lastBallPos
+          : null);
+      if (ballForPossession && persons && persons.length > 0) {
+        this.updatePossession(persons, ballForPossession, currentTime);
+      }
 
       if (ballSettled.status === "rejected") {
         // Surface inference failures instead of silently looking like
@@ -397,15 +383,6 @@ export class BallShotDetector implements ShotDetector {
         // the next analyses can continue instead of staying stuck.
         if (!ballChannel.ready) void this.init().catch(() => undefined);
         return null;
-      }
-      const result = ballSettled.value;
-      const persons =
-        playerSettled?.status === "fulfilled" ? playerSettled.value.persons : undefined;
-
-      const best = [...result.detections].sort((a, b) => b.score - a.score)[0];
-
-      if (best && persons && persons.length > 0) {
-        this.updatePossession(persons, best, currentTime);
       }
 
       if (best) {
@@ -423,12 +400,15 @@ export class BallShotDetector implements ShotDetector {
         if (this.samples.length === 0) {
           // Show the best ball score seen so users can tell a near-miss
           // (raise sensitivity) from a weak/absent detection.
-          this.status = `Buscando balón… (máx. ${Math.round(result.maxBallConf * 100)}%)`;
+          this.status = `Buscando balón… (máx. ${Math.round((result?.maxBallConf ?? 0) * 100)}%)`;
         }
         return null;
       }
 
       this.pruneSamples(currentTime);
+      // El enfriamiento evita contar el mismo chute dos veces, pero no
+      // detiene el seguimiento automático de la posesión.
+      if (currentTime - this.lastTriggerTime < this.options.cooldownSeconds) return null;
       const shot = this.detectShotTowardGoal();
       if (shot) {
         this.lastTriggerTime = currentTime;
@@ -448,87 +428,132 @@ export class BallShotDetector implements ShotDetector {
       current: this.possessionTeam,
       colorA: this.centroidA ? [...this.centroidA] as [number, number, number] : null,
       colorB: this.centroidB ? [...this.centroidB] as [number, number, number] : null,
+      aChanges: this.possessionChanges[0],
+      bChanges: this.possessionChanges[1],
+      lastChangeAt: this.lastChangeAt,
+      segments: this.segments.map((s) => ({ ...s })),
     };
   }
 
+  /** Acumula el tiempo transcurrido al equipo que tenía la posesión. */
+  private accruePossessionTime(currentTime: number): void {
+    if (this.lastPossessionAt != null && this.possessionTeam != null) {
+      const dt = clamp(currentTime - this.lastPossessionAt, 0, 15);
+      this.teamSeconds[this.possessionTeam] += dt;
+      const current = this.segments[this.segments.length - 1];
+      if (current && current.end === null) current.end = currentTime;
+    }
+    this.lastPossessionAt = currentTime;
+  }
+
+  /** Abre un nuevo tramo de posesión, cerrando el anterior si estaba abierto. */
+  private startPossessionSegment(team: 0 | 1, startTime: number): void {
+    const current = this.segments[this.segments.length - 1];
+    if (current && current.end === null) current.end = Math.max(startTime, current.start);
+    this.segments.push({ team, start: startTime, end: null });
+  }
+
   /**
-   * Assign the team of the player nearest the ball and accumulate
-   * possession time. Teams are clusters of jersey (torso) colours seeded
-   * online from the first dissimilar colours seen near the ball.
+   * Corrección manual opcional: asigna la posesión a un equipo y cuenta el
+   * cambio solo cuando el equipo realmente cambia.
+   */
+  setPossession(team: 0 | 1, currentTime: number): void {
+    this.accruePossessionTime(currentTime);
+    if (this.possessionTeam !== null && this.possessionTeam !== team) {
+      this.commitPossessionChange(team, currentTime);
+    } else if (this.possessionTeam === null) {
+      this.possessionTeam = team;
+      this.startPossessionSegment(team, currentTime);
+    }
+    this.pendingTeam = null;
+    this.pendingCount = 0;
+  }
+
+  /** Registra un cambio de equipo en el contador y en el listado. */
+  private commitPossessionChange(team: 0 | 1, currentTime: number): void {
+    this.possessionChanges[team] += 1;
+    this.possessionTeam = team;
+    this.lastChangeAt = currentTime;
+    this.startPossessionSegment(team, currentTime);
+    this.pendingTeam = null;
+    this.pendingCount = 0;
+  }
+
+  /**
+   * Detecta automáticamente la posesión en cada muestra: calibra los dos
+   * colores de equipo con todos los jugadores visibles, toma al jugador más
+   * cercano al balón y registra el cambio de equipo con anti-parpadeo.
    */
   private updatePossession(
     persons: WorkerPerson[],
-    ball: WorkerDetection,
+    ball: { x: number; y: number },
     currentTime: number,
   ): void {
-    // Accrue elapsed video time to the current team first: possession
-    // persists through passes/loose balls until the other team confirms
-    // control (hysteresis below).
-    if (this.lastPossessionAt != null && this.possessionTeam != null) {
-      const dt = clamp(currentTime - this.lastPossessionAt, 0, 5);
-      this.teamSeconds[this.possessionTeam] += dt;
-    }
-    this.lastPossessionAt = currentTime;
-
-    // Only plausible on-pitch players: not tiny specks, not huge foreground
-    // figures (staff/photographers near the sideline camera, cut off at the
-    // frame edges).
+    // Filtro permisivo para planos generales: jugadores pequeños o cerca de
+    // los bordes también cuentan.
     const onPitch = persons.filter((p) => {
       const h = p.y2 - p.y1;
       const w = p.x2 - p.x1;
       return (
-        h >= 0.07 &&
-        h <= 0.5 &&
+        h >= 0.035 &&
+        h <= 0.65 &&
         w > 0 &&
-        w <= 0.25 &&
-        p.x1 > 0.01 &&
-        p.x2 < 0.99 &&
-        p.y2 <= 0.98
+        w <= 0.32 &&
+        p.x1 > -0.02 &&
+        p.x2 < 1.02 &&
+        p.y2 <= 1.02
       );
     });
     if (onPitch.length === 0) return;
 
-    // Player closest to the ball centre. Only that player's colour feeds
-    // the team clusters, so centroids are seeded from players actually
-    // involved with the ball rather than bystanders.
+    this.calibrateTeams(onPitch.map((p) => p.color));
+
+    // Distancia al jugador más cercano: se mide al rectángulo y al centro,
+    // porque el balón a los pies suele caer justo fuera de la caja.
     let nearest: WorkerPerson | null = null;
     let bestDist = Infinity;
     for (const p of onPitch) {
       const dx = ball.x < p.x1 ? p.x1 - ball.x : ball.x > p.x2 ? ball.x - p.x2 : 0;
       const dy = ball.y < p.y1 ? p.y1 - ball.y : ball.y > p.y2 ? ball.y - p.y2 : 0;
-      const dist = Math.hypot(dx, dy);
+      const boxDist = Math.hypot(dx, dy);
+      const centerDist = Math.hypot(
+        ball.x - (p.x1 + p.x2) / 2,
+        ball.y - (p.y1 + p.y2) / 2,
+      );
+      const dist = Math.min(boxDist, centerDist * 0.7);
       if (dist < bestDist) {
         bestDist = dist;
         nearest = p;
       }
     }
-    if (!nearest || bestDist > 0.16) {
-      this.pendingTeam = null;
-      this.pendingCount = 0;
-      return;
-    }
+    if (!nearest || bestDist > 0.25) return;
     const candidate = this.teamOfColor(nearest.color);
-    if (candidate === null) {
+    if (candidate === null) return;
+
+    // Anti-parpadeo por tiempo de vídeo (no por número de muestras):
+    // fuera de la ventana de rebote, la primera muestra fiable registra el
+    // cambio enseguida para no perder posesiones cortas; justo después de un
+    // cambio se piden 2 muestras del mismo equipo para evitar falsos cambios.
+    if (this.possessionTeam === null) {
+      this.possessionTeam = candidate;
+      this.startPossessionSegment(candidate, currentTime);
       this.pendingTeam = null;
       this.pendingCount = 0;
       return;
     }
-
-    // Hysteresis: switching teams requires 2 consecutive candidate
-    // analyses, but the first clear candidate assigns possession at once.
-    if (this.possessionTeam === null && candidate !== null) {
-      this.possessionTeam = candidate;
+    if (candidate === this.possessionTeam) {
       this.pendingTeam = null;
       this.pendingCount = 0;
-    } else if (candidate === null || candidate === this.possessionTeam) {
-      this.pendingTeam = null;
-      this.pendingCount = 0;
-    } else if (candidate === this.pendingTeam) {
+      return;
+    }
+    if (this.lastChangeAt === null || currentTime - this.lastChangeAt >= 1.5) {
+      this.commitPossessionChange(candidate, currentTime);
+      return;
+    }
+    if (candidate === this.pendingTeam) {
       this.pendingCount++;
       if (this.pendingCount >= 2) {
-        this.possessionTeam = candidate;
-        this.pendingTeam = null;
-        this.pendingCount = 0;
+        this.commitPossessionChange(candidate, currentTime);
       }
     } else {
       this.pendingTeam = candidate;
@@ -536,34 +561,120 @@ export class BallShotDetector implements ShotDetector {
     }
   }
 
-  /** Map a jersey colour to team 0/1, seeding/updating centroids online. */
-  private teamOfColor(color: [number, number, number]): 0 | 1 | null {
-    if (!this.centroidA) {
-      this.centroidA = [...color] as [number, number, number];
-      return 0;
+  /**
+   * Calibra los dos colores de camiseta a partir de todos los jugadores
+   * visibles: siembra con el par más distante, refina con k-means y
+   * re-siembra si los centroides quedaron mal situados.
+   */
+  private calibrateTeams(colors: [number, number, number][]): void {
+    if (colors.length === 0) return;
+    if (!this.centroidA || !this.centroidB) {
+      this.reseedTeams(colors);
+      return;
     }
-    const distA = colorDistance(color, this.centroidA);
-    if (!this.centroidB) {
-      if (distA > 55) {
-        this.centroidB = [...color] as [number, number, number];
-        return 1;
+
+    let sumA: [number, number, number] = [0, 0, 0];
+    let sumB: [number, number, number] = [0, 0, 0];
+    let nA = 0;
+    let nB = 0;
+    for (const c of colors) {
+      const dA = colorDistance(c, this.centroidA);
+      const dB = colorDistance(c, this.centroidB);
+      if (Math.min(dA, dB) > 115) continue; // árbitro / portero / otro kit
+      if (dA <= dB) {
+        sumA[0] += c[0];
+        sumA[1] += c[1];
+        sumA[2] += c[2];
+        nA++;
+      } else {
+        sumB[0] += c[0];
+        sumB[1] += c[1];
+        sumB[2] += c[2];
+        nB++;
       }
-      this.updateCentroid("A", color);
-      return 0;
     }
+    // Solo si durante varios análisis seguidos casi todos los jugadores
+    // caen en un solo grupo se considera que la calibración era errónea:
+    // en planos cerrados puede verse temporalmente un solo equipo y no
+    // conviene borrar la posesión por un fotograma aislado.
+    if (colors.length >= 6 && Math.min(nA, nB) < colors.length * 0.08) {
+      this.badCalibrationFrames++;
+      if (this.badCalibrationFrames >= 4) {
+        this.reseedTeams(colors);
+        this.possessionTeam = null;
+        this.pendingTeam = null;
+        this.pendingCount = 0;
+        this.badCalibrationFrames = 0;
+        return;
+      }
+    } else {
+      this.badCalibrationFrames = 0;
+    }
+    if (nA > 0) this.updateCentroid("A", [sumA[0] / nA, sumA[1] / nA, sumA[2] / nA]);
+    if (nB > 0) this.updateCentroid("B", [sumB[0] / nB, sumB[1] / nB, sumB[2] / nB]);
+  }
+
+  /**
+   * Siembra los dos equipos con k-means sobre todos los jugadores visibles:
+   * parte del par más separado y converge a los dos grupos mayoritarios,
+   * evitando que un árbitro o portero de color atípico ocupe un centroide.
+   */
+  private reseedTeams(colors: [number, number, number][]): void {
+    let bestPair: [[number, number, number], [number, number, number]] | null = null;
+    let maxDist = 0;
+    for (let i = 0; i < colors.length; i++) {
+      for (let j = i + 1; j < colors.length; j++) {
+        const d = colorDistance(colors[i]!, colors[j]!);
+        if (d > maxDist) {
+          maxDist = d;
+          bestPair = [colors[i]!, colors[j]!];
+        }
+      }
+    }
+    if (!bestPair) return;
+    let a: [number, number, number] = [...bestPair[0]] as [number, number, number];
+    let b: [number, number, number] = [...bestPair[1]] as [number, number, number];
+    for (let iter = 0; iter < 4; iter++) {
+      let sumA: [number, number, number] = [0, 0, 0];
+      let sumB: [number, number, number] = [0, 0, 0];
+      let nA = 0;
+      let nB = 0;
+      for (const c of colors) {
+        if (colorDistance(c, a) <= colorDistance(c, b)) {
+          sumA[0] += c[0];
+          sumA[1] += c[1];
+          sumA[2] += c[2];
+          nA++;
+        } else {
+          sumB[0] += c[0];
+          sumB[1] += c[1];
+          sumB[2] += c[2];
+          nB++;
+        }
+      }
+      if (nA === 0 || nB === 0) break;
+      a = [sumA[0] / nA, sumA[1] / nA, sumA[2] / nA];
+      b = [sumB[0] / nB, sumB[1] / nB, sumB[2] / nB];
+    }
+    // Aún no hay dos kits suficientemente diferenciados en pantalla.
+    if (colorDistance(a, b) < 30) return;
+    this.centroidA = a;
+    this.centroidB = b;
+  }
+
+  /** Asigna un color de camiseta a uno de los dos equipos calibrados. */
+  private teamOfColor(color: [number, number, number]): 0 | 1 | null {
+    if (!this.centroidA || !this.centroidB) return null;
+    const distA = colorDistance(color, this.centroidA);
     const distB = colorDistance(color, this.centroidB);
-    const team: 0 | 1 = distA <= distB ? 0 : 1;
-    const best = Math.min(distA, distB);
-    // Far from both centroids: referee/goalkeeper/other kit — no team.
-    if (best > 90) return null;
-    this.updateCentroid(team === 0 ? "A" : "B", color);
-    return team;
+    if (Math.min(distA, distB) > 115) return null;
+    return distA <= distB ? 0 : 1;
   }
 
   private updateCentroid(which: "A" | "B", color: [number, number, number]): void {
     const c = which === "A" ? this.centroidA : this.centroidB;
     if (!c) return;
-    const alpha = 0.08;
+    const alpha = 0.15;
     c[0] += (color[0] - c[0]) * alpha;
     c[1] += (color[1] - c[1]) * alpha;
     c[2] += (color[2] - c[2]) * alpha;
@@ -618,14 +729,20 @@ export class BallShotDetector implements ShotDetector {
     this.lastTriggerTime = -Infinity;
     this.lastAnalysisAt = -1;
     this.teamSeconds = [0, 0];
+    this.possessionChanges = [0, 0];
     this.possessionTeam = null;
     this.pendingTeam = null;
     this.pendingCount = 0;
     this.centroidA = null;
     this.centroidB = null;
     this.lastPossessionAt = null;
-    this.frameCounter = 0;
-    if (ballChannel.ready) this.status = "Modelo listo (buscando balón...)";
+    this.lastChangeAt = null;
+    this.badCalibrationFrames = 0;
+    this.lastBallPos = null;
+    this.segments = [];
+    if (ballChannel.ready && playerChannel.ready) {
+      this.status = "Modelos listos (detectando...)";
+    }
   }
 }
 
@@ -655,23 +772,6 @@ async function captureFramePair(
   const first = await createImageBitmap(canvas);
   const second = await createImageBitmap(canvas);
   return [first, second];
-}
-
-/** Capture the current video frame as an ImageBitmap to send to a worker. */
-async function captureFrame(
-  video: HTMLVideoElement,
-  fallbackCanvas: HTMLCanvasElement,
-): Promise<ImageBitmap> {
-  try {
-    return await createImageBitmap(video);
-  } catch {
-    fallbackCanvas.width = video.videoWidth;
-    fallbackCanvas.height = video.videoHeight;
-    const ctx = fallbackCanvas.getContext("2d");
-    if (!ctx) throw new Error("Canvas 2d context unavailable");
-    ctx.drawImage(video, 0, 0);
-    return createImageBitmap(fallbackCanvas);
-  }
 }
 
 export function createDetector(options?: { sensitivity?: number }): ShotDetector {

@@ -1,5 +1,5 @@
 import "./style.css";
-import { createDetector, type ShotEvent } from "./detector";
+import { createDetector, type PossessionState } from "./detector";
 
 function getEl<T extends Element>(selector: string): T {
   const el = document.querySelector<T>(selector);
@@ -15,10 +15,6 @@ const shotCountEl = getEl<HTMLParagraphElement>("#shot-count");
 const statusEl = getEl<HTMLSpanElement>("#status");
 const toggleBtn = getEl<HTMLButtonElement>("#toggle-detection");
 const resetBtn = getEl<HTMLButtonElement>("#reset-count");
-const manualAddBtn = getEl<HTMLButtonElement>("#manual-add");
-const manualSubBtn = getEl<HTMLButtonElement>("#manual-sub");
-const eventList = getEl<HTMLUListElement>("#event-list");
-const eventCountEl = getEl<HTMLSpanElement>("#event-count");
 const sensitivityInput = getEl<HTMLInputElement>("#sensitivity");
 const sensitivityValue = getEl<HTMLSpanElement>("#sensitivity-value");
 const possAEl = getEl<HTMLSpanElement>("#poss-a");
@@ -27,6 +23,12 @@ const possAColorEl = getEl<HTMLSpanElement>("#poss-a-color");
 const possBColorEl = getEl<HTMLSpanElement>("#poss-b-color");
 const possBarAEl = getEl<HTMLDivElement>("#poss-bar-a");
 const possessionCurrentEl = getEl<HTMLParagraphElement>("#possession-current");
+const possChangesAEl = getEl<HTMLSpanElement>("#poss-changes-a");
+const possChangesBEl = getEl<HTMLSpanElement>("#poss-changes-b");
+const possChangesAColorEl = getEl<HTMLSpanElement>("#poss-changes-a-color");
+const possChangesBColorEl = getEl<HTMLSpanElement>("#poss-changes-b-color");
+const possessionListEl = getEl<HTMLUListElement>("#possession-list");
+const possessionListCountEl = getEl<HTMLSpanElement>("#possession-list-count");
 
 let detector = createDetector({ sensitivity: Number(sensitivityInput.value) });
 const analysisCanvas = document.createElement("canvas");
@@ -36,12 +38,8 @@ let shotCount = 0;
 let detectionEnabled = false;
 let rafId: number | null = null;
 let lastAnalysisTime = -1;
-let lastDetectedAt = -Infinity;
 let analyzing = false;
-const events: ShotEvent[] = [];
 
-/** Minimum seconds between two counted shots to avoid duplicate detections. */
-const DETECTION_COOLDOWN_SECONDS = 2;
 /** Analyze roughly every N seconds of video time. */
 const ANALYSIS_INTERVAL_SECONDS = 0.25;
 
@@ -78,65 +76,78 @@ function renderPossession(): void {
   possBColorEl.style.background = rgbCss(poss.colorB);
   possBarAEl.style.width = `${total > 0 ? pctA : 50}%`;
   possBarAEl.style.background = rgbCss(poss.colorA);
+  const lastChange =
+    poss.lastChangeAt != null ? ` · último cambio ${formatTime(poss.lastChangeAt)}` : "";
   possessionCurrentEl.textContent =
-    poss.current === 0
+    (poss.current === 0
       ? "Posesión actual: Equipo 1"
       : poss.current === 1
         ? "Posesión actual: Equipo 2"
-        : "Sin posesión asignada";
+        : "Sin posesión asignada") + lastChange;
+  possChangesAEl.textContent = String(poss.aChanges);
+  possChangesBEl.textContent = String(poss.bChanges);
+  possChangesAColorEl.style.background = rgbCss(poss.colorA);
+  possChangesBColorEl.style.background = rgbCss(poss.colorB);
+  renderPossessionList(poss);
 }
 
-function renderEvents(): void {
-  eventCountEl.textContent = `${events.length} ${events.length === 1 ? "evento" : "eventos"}`;
-  eventList.innerHTML = "";
+function formatDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0 s";
+  if (seconds < 60) return `${Math.max(1, Math.round(seconds))} s`;
+  return formatTime(seconds);
+}
 
-  if (events.length === 0) {
+function renderPossessionList(poss: PossessionState): void {
+  const segments = poss.segments;
+  possessionListCountEl.textContent = `${segments.length} ${
+    segments.length === 1 ? "posesión" : "posesiones"
+  }`;
+  possessionListEl.innerHTML = "";
+
+  if (segments.length === 0) {
     const li = document.createElement("li");
     li.className = "event-empty";
-    li.textContent = "Los chutes detectados aparecerán aquí.";
-    eventList.appendChild(li);
+    li.textContent = "Las posesiones detectadas aparecerán aquí.";
+    possessionListEl.appendChild(li);
     return;
   }
 
-  for (const event of [...events].reverse()) {
+  for (const seg of [...segments].reverse()) {
     const li = document.createElement("li");
+    li.className = "possession-item";
+
     const time = document.createElement("span");
     time.className = "event-time";
-    time.textContent = formatTime(event.time);
+    time.textContent = `${formatTime(seg.start)}–${seg.end == null ? "…" : formatTime(seg.end)}`;
 
-    const label = document.createElement("span");
-    const confidence =
-      typeof event.confidence === "number" ? ` (${Math.round(event.confidence * 100)}%)` : "";
-    label.textContent = `${event.label}${confidence}`;
+    const swatch = document.createElement("span");
+    swatch.className = "possession-swatch possession-item-swatch";
+    swatch.style.background = rgbCss(seg.team === 0 ? poss.colorA : poss.colorB);
 
-    li.append(time, label);
-    eventList.appendChild(li);
+    const team = document.createElement("span");
+    team.className = "possession-item-team";
+    team.textContent = seg.team === 0 ? "Equipo 1" : "Equipo 2";
+
+    const duration = document.createElement("span");
+    duration.className = "possession-item-duration";
+    duration.textContent =
+      seg.end == null ? "en curso" : formatDuration(seg.end - seg.start);
+
+    li.append(time, swatch, team, duration);
+    possessionListEl.appendChild(li);
   }
 }
 
-function addShot(event: ShotEvent): void {
+function addShot(): void {
   shotCount += 1;
-  events.push(event);
   renderCount();
-  renderEvents();
-}
-
-function removeShot(): void {
-  if (shotCount === 0) return;
-  shotCount -= 1;
-  events.pop();
-  renderCount();
-  renderEvents();
 }
 
 function resetCounter(): void {
   shotCount = 0;
-  events.length = 0;
-  lastDetectedAt = -Infinity;
   lastAnalysisTime = -1;
   detector.reset();
   renderCount();
-  renderEvents();
   renderPossession();
 }
 
@@ -182,8 +193,8 @@ async function analyzeFrame(): Promise<void> {
   if (now - lastAnalysisTime < ANALYSIS_INTERVAL_SECONDS) return;
   lastAnalysisTime = now;
 
-  if (now - lastDetectedAt < DETECTION_COOLDOWN_SECONDS) return;
-
+  // No se bloquea el análisis tras un chute: el detector ya aplica su
+  // enfriamiento solo al conteo de chutes, sin detener la posesión.
   ensureCanvasSize();
   analysisCtx.drawImage(video, 0, 0, analysisCanvas.width, analysisCanvas.height);
 
@@ -197,8 +208,7 @@ async function analyzeFrame(): Promise<void> {
     });
 
     if (detected) {
-      lastDetectedAt = now;
-      addShot(detected);
+      addShot();
     }
   } finally {
     analyzing = false;
@@ -293,17 +303,6 @@ resetBtn.addEventListener("click", () => {
   syncStatus();
 });
 
-manualAddBtn.addEventListener("click", () => {
-  addShot({
-    time: video.currentTime || 0,
-    label: "Chute a puerta (manual)",
-  });
-});
-
-manualSubBtn.addEventListener("click", () => {
-  removeShot();
-});
-
 sensitivityInput.addEventListener("input", () => {
   const value = Number(sensitivityInput.value);
   sensitivityValue.textContent = value.toFixed(1);
@@ -315,5 +314,4 @@ sensitivityInput.addEventListener("input", () => {
 });
 
 renderCount();
-renderEvents();
 syncStatus();

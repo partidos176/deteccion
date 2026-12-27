@@ -184,11 +184,10 @@ scope.onmessage = async (event: MessageEvent) => {
   try {
     if (msg.type === "load") {
       role = msg.role ?? "ball";
-      // Without setting wasmPaths, ORT looks for the .wasm next to the
-      // bundled JS (name without hash) and servers answer with index.html:
-// "expected magic word 00 61 73 6d, found 3c 21 64 6f". The CDN keeps the
-      // exact filenames. Single thread: multi-threaded workers spawned from
-      // CDN scripts can hang/crash the tab.
+      // Los archivos WASM y los modelos ONNX se sirven desde public/ en el
+      // mismo servidor local: sin depender de CDN/HuggingFace y con nombres
+      // exactos (de lo contrario ORT pide el .wasm sin hash y recibe index.html).
+      // Single thread: multi-threaded workers can hang/crash the tab.
       ort.env.wasm.wasmPaths = ORT_WASM_PATHS;
       ort.env.wasm.numThreads = 1;
       session = await ort.InferenceSession.create(

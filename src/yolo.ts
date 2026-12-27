@@ -1,22 +1,28 @@
 // Shared YOLO decoding helpers used by the detection Web Worker
 // (src/ball.worker.ts). Kept free of DOM/ORT imports so it can run in a
 // worker; it operates on the raw output tensor data.
+import ortWasmMjsUrl from "./assets/ort-wasm-simd-threaded.mjs?url";
 
 // YOLO11n fine-tuned for ball detection (classes: 0="Ball", 1="Hole").
 // Replaces the previous YOLOv9 soccer-ball ONNX: in on-device tests that
 // model never exceeded ~0.11 confidence on real match frames (even with the
 // ball clearly visible) and took ~8 s/frame in WASM, while this one detects
 // the ball at 0.8-0.9 confidence in ~1.7 s/frame.
-export const MODEL_URL =
-  "https://huggingface.co/Zhibohe/balls_yolo11/resolve/main/weights/best.onnx";
+export const MODEL_URL = "/models/ball_yolo11.onnx";
 export const INPUT_SIZE = 1088;
 /** Output channel for the "Ball" class (the other class is "Hole"). */
 export const BALL_CHANNEL = 4;
 /** Plausible ball size: reject boxes wider than this fraction of the frame. */
 export const MAX_BALL_WIDTH_FRACTION = 0.15;
-/** ONNX Runtime WASM files (exact filenames, pinned to the installed version). */
-export const ORT_WASM_PATHS =
-  "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
+/**
+ * ONNX Runtime WASM servido localmente (sin depender de CDN externo).
+ * El ".mjs" se importa como asset de Vite (?url) porque ORT lo carga con
+ * import() dinámico y Vite no permite importar módulos desde /public.
+ */
+export const ORT_WASM_PATHS = {
+  mjs: ortWasmMjsUrl,
+  wasm: "/ort-wasm/ort-wasm-simd-threaded.wasm",
+};
 
 export interface Letterbox {
   offsetX: number;
@@ -152,8 +158,7 @@ export function clamp(value: number, min: number, max: number): number {
 // People (players) model: stock YOLOv8n COCO ONNX, class 0 = "person".
 // ---------------------------------------------------------------------------
 
-export const PLAYER_MODEL_URL =
-  "https://huggingface.co/habeebc12/yolov8n-onnx/resolve/main/yolov8n.onnx";
+export const PLAYER_MODEL_URL = "/models/yolov8n.onnx";
 export const PLAYER_INPUT_SIZE = 640;
 /** COCO class index for "person" in the YOLOv8n output. */
 export const PERSON_CHANNEL = 4;

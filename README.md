@@ -22,8 +22,9 @@ El proyecto incluye la interfaz y el flujo completo de conteo:
 
 La detección automática está conectada mediante un módulo intercambiable en `src/detector.ts`.
 
-- **Detector por defecto (v3):** `BallShotDetector` (ONNX Runtime Web + modelo YOLOv9 específico de balón de fútbol: `acatorcini/yolov9-soccer-ball`). Detecta el balón pequeño en tomas de fútbol, sigue su trayectoria y cuenta cuando se desplaza rápido hacia una portería (optimizado para cámara TV lateral). Esto apunta al criterio “chute hacia portería”.
-- **Limitaciones:** requiere internet para descargar modelo/WASM la primera vez; el balón puede perderse por oclusión/blur; no confirma gol ni “a puerta” con semántica perfecta (usa trayectoria + zona). Se puede ajustar sensibilidad y corregir con +1/-1.
+- **Detector por defecto (v3):** `BallShotDetector` (ONNX Runtime Web + YOLO11 para balón y YOLOv8n para jugadores). Detecta el balón pequeño, sigue su trayectoria y cuenta los chutes hacia portería; además **cuenta automáticamente los cambios de posesión y el tiempo de cada equipo** a partir del color de camiseta de los jugadores.
+- **Modelos locales:** los archivos ONNX y WASM están en `public/` y se sirven desde el mismo servidor, sin depender de internet.
+- **Limitaciones:** el balón puede perderse por oclusión/blur; no confirma gol ni “a puerta” con semántica perfecta (usa trayectoria + zona). Se puede ajustar sensibilidad y corregir con +1/-1.
 
 ## Requisitos
 
