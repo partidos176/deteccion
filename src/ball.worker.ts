@@ -1,7 +1,7 @@
 // Detection Web Worker. One instance runs the ball model, another runs
-// the player model: sharing a single worker between the two ORT sessions
-// wedges after a few player inferences, and separate workers also let
-// both inferences run in parallel on different cores.
+// the players model: inference then happens off the main thread so playback
+// stays fluid, both models run in parallel, and a wedged worker can be
+// discarded and recreated without affecting the other.
 //
 // Protocol (main -> worker):
 //   { type: "load", role: "ball" | "players" }
@@ -16,14 +16,14 @@
 // { x1, y1, x2, y2, score } plus the average jersey (torso) color [r,g,b].
 import * as ort from "onnxruntime-web/wasm";
 import {
-  INPUT_SIZE,
-  MODEL_URL,
+  BALL_INPUT_SIZE,
+  BALL_MODEL_URL,
   ORT_WASM_PATHS,
   PLAYER_INPUT_SIZE,
   PLAYER_MODEL_URL,
   computeLetterbox,
-  decodePersonOutput,
-  decodeYoloOutput,
+  decodeBallOutput,
+  decodePlayerOutput,
   type Detection,
   type Letterbox,
 } from "./yolo";
@@ -115,16 +115,16 @@ async function runBall(
   confThreshold: number,
 ): Promise<{ detections: unknown[]; maxBallConf: number }> {
   if (!session) throw new Error("Ball session not loaded");
-  const img = letterboxPixels(bitmap, videoW, videoH, INPUT_SIZE);
-  const tensor = toNchwFloat32(img.rgba, INPUT_SIZE, INPUT_SIZE);
+  const img = letterboxPixels(bitmap, videoW, videoH, BALL_INPUT_SIZE);
+  const tensor = toNchwFloat32(img.rgba, BALL_INPUT_SIZE, BALL_INPUT_SIZE);
   const out = await session.run({
-    [inputName]: new ort.Tensor("float32", tensor, [1, 3, INPUT_SIZE, INPUT_SIZE]),
+    [inputName]: new ort.Tensor("float32", tensor, [1, 3, BALL_INPUT_SIZE, BALL_INPUT_SIZE]),
   });
   const output = out[session.outputNames[0]!];
-  const { detections, maxBallConf } = decodeYoloOutput(
+  const { detections, maxBallConf } = decodeBallOutput(
     output.data as Float32Array,
     output.dims,
-    confThreshold,
+    Math.min(confThreshold, 0.25),
     videoW,
     videoH,
     img.lb,
@@ -153,10 +153,10 @@ async function runPlayers(
     [inputName]: new ort.Tensor("float32", tensor, [1, 3, PLAYER_INPUT_SIZE, PLAYER_INPUT_SIZE]),
   });
   const output = out[session.outputNames[0]!];
-  const personBoxes = decodePersonOutput(
+  const personBoxes = decodePlayerOutput(
     output.data as Float32Array,
     output.dims,
-    0.35,
+    0.2,
     videoW,
     videoH,
     img.lb,
@@ -191,7 +191,7 @@ scope.onmessage = async (event: MessageEvent) => {
       ort.env.wasm.wasmPaths = ORT_WASM_PATHS;
       ort.env.wasm.numThreads = 1;
       session = await ort.InferenceSession.create(
-        role === "players" ? PLAYER_MODEL_URL : MODEL_URL,
+        role === "players" ? PLAYER_MODEL_URL : BALL_MODEL_URL,
         { executionProviders: ["wasm"], graphOptimizationLevel: "all" },
       );
       inputName = session.inputNames[0] ?? "images";

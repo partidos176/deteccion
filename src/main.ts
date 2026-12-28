@@ -19,6 +19,7 @@ const sensitivityInput = getEl<HTMLInputElement>("#sensitivity");
 const sensitivityValue = getEl<HTMLSpanElement>("#sensitivity-value");
 const possAEl = getEl<HTMLSpanElement>("#poss-a");
 const possBEl = getEl<HTMLSpanElement>("#poss-b");
+const possNeutralEl = getEl<HTMLParagraphElement>("#poss-neutral");
 const possAColorEl = getEl<HTMLSpanElement>("#poss-a-color");
 const possBColorEl = getEl<HTMLSpanElement>("#poss-b-color");
 const possBarAEl = getEl<HTMLDivElement>("#poss-bar-a");
@@ -29,6 +30,13 @@ const possChangesAColorEl = getEl<HTMLSpanElement>("#poss-changes-a-color");
 const possChangesBColorEl = getEl<HTMLSpanElement>("#poss-changes-b-color");
 const possessionListEl = getEl<HTMLUListElement>("#possession-list");
 const possessionListCountEl = getEl<HTMLSpanElement>("#possession-list-count");
+const teamAColorInput = getEl<HTMLInputElement>("#team-a-color");
+const teamBColorInput = getEl<HTMLInputElement>("#team-b-color");
+const teamAutoBtn = getEl<HTMLButtonElement>("#team-auto");
+const teamSwapBtn = getEl<HTMLButtonElement>("#team-swap");
+const debugEl = getEl<HTMLParagraphElement>("#detector-debug");
+
+let manualTeamColors: [[number, number, number], [number, number, number]] | null = null;
 
 let detector = createDetector({ sensitivity: Number(sensitivityInput.value) });
 const analysisCanvas = document.createElement("canvas");
@@ -65,16 +73,42 @@ function rgbCss(color: [number, number, number] | null): string {
   return `rgb(${Math.round(color[0])}, ${Math.round(color[1])}, ${Math.round(color[2])})`;
 }
 
+function hexToRgb(hex: string): [number, number, number] {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function rgbToHex(color: [number, number, number] | null): string {
+  if (!color) return "#cccccc";
+  const h = (v: number) => Math.round(v).toString(16).padStart(2, "0");
+  return `#${h(color[0])}${h(color[1])}${h(color[2])}`;
+}
+
+function applyManualColors(): void {
+  const a = hexToRgb(teamAColorInput.value);
+  const b = hexToRgb(teamBColorInput.value);
+  manualTeamColors = [a, b];
+  detector.setTeamColors?.(a, b);
+}
+
+function setAutoColors(): void {
+  manualTeamColors = null;
+  detector.setTeamColors?.(null, null);
+}
+
 function renderPossession(): void {
   const poss = detector.getPossession?.();
   if (!poss) return;
-  const total = poss.aSeconds + poss.bSeconds;
+  const total = poss.aSeconds + poss.bSeconds + poss.neutralSeconds;
   const pctA = total > 0 ? Math.round((poss.aSeconds / total) * 100) : 0;
+  const pctB = total > 0 ? Math.round((poss.bSeconds / total) * 100) : 0;
+  const pctN = Math.max(0, 100 - pctA - pctB);
   possAEl.textContent = `${pctA}% (${formatTime(poss.aSeconds)})`;
-  possBEl.textContent = `${100 - pctA}% (${formatTime(poss.bSeconds)})`;
+  possBEl.textContent = `${pctB}% (${formatTime(poss.bSeconds)})`;
+  possNeutralEl.textContent = `Neutro: ${pctN}% (${formatTime(poss.neutralSeconds)})`;
   possAColorEl.style.background = rgbCss(poss.colorA);
   possBColorEl.style.background = rgbCss(poss.colorB);
-  possBarAEl.style.width = `${total > 0 ? pctA : 50}%`;
+  possBarAEl.style.width = `${total > 0 ? (poss.aSeconds / total) * 100 : 50}%`;
   possBarAEl.style.background = rgbCss(poss.colorA);
   const lastChange =
     poss.lastChangeAt != null ? ` · último cambio ${formatTime(poss.lastChangeAt)}` : "";
@@ -153,6 +187,10 @@ function resetCounter(): void {
 
 function syncStatus(): void {
   renderPossession();
+  const dbg = detector.getDebug?.();
+  debugEl.textContent = dbg
+    ? `Balón ${Math.round(dbg.ballConf * 100)}%${dbg.ballPos ? ` (${dbg.ballPos.x.toFixed(2)},${dbg.ballPos.y.toFixed(2)})` : ""} · ${dbg.players} jugadores · ${dbg.reason}${dbg.nearest ? ` · jugador (${dbg.nearest.x.toFixed(2)},${dbg.nearest.y.toFixed(2)}) rgb(${dbg.nearest.color.map(Math.round).join(",")})` : ""}`
+    : "";
   const extra = detector.getStatus ? ` · ${detector.getStatus()}` : "";
   if (!detectionEnabled) {
     setStatus(`En espera${extra}`, "idle");
@@ -307,9 +345,35 @@ sensitivityInput.addEventListener("input", () => {
   const value = Number(sensitivityInput.value);
   sensitivityValue.textContent = value.toFixed(1);
   detector = createDetector({ sensitivity: value });
+  if (manualTeamColors) {
+    detector.setTeamColors?.(manualTeamColors[0], manualTeamColors[1]);
+  }
   if (detectionEnabled && detector.init) {
     void detector.init().then(() => syncStatus()).catch(() => syncStatus());
   }
+  syncStatus();
+});
+
+teamAColorInput.addEventListener("input", applyManualColors);
+teamBColorInput.addEventListener("input", applyManualColors);
+teamAutoBtn.addEventListener("click", () => {
+  setAutoColors();
+  syncStatus();
+});
+teamSwapBtn.addEventListener("click", () => {
+  detector.swapTeams?.();
+  if (manualTeamColors) {
+    manualTeamColors = [manualTeamColors[1], manualTeamColors[0]];
+    teamAColorInput.value = rgbToHex(manualTeamColors[0]);
+    teamBColorInput.value = rgbToHex(manualTeamColors[1]);
+  } else {
+    const poss = detector.getPossession?.();
+    if (poss?.colorA && poss.colorB) {
+      teamAColorInput.value = rgbToHex(poss.colorA);
+      teamBColorInput.value = rgbToHex(poss.colorB);
+    }
+  }
+  renderPossession();
   syncStatus();
 });
 

@@ -3,15 +3,9 @@
 // worker; it operates on the raw output tensor data.
 import ortWasmMjsUrl from "./assets/ort-wasm-simd-threaded.mjs?url";
 
-// YOLO11n fine-tuned for ball detection (classes: 0="Ball", 1="Hole").
-// Replaces the previous YOLOv9 soccer-ball ONNX: in on-device tests that
-// model never exceeded ~0.11 confidence on real match frames (even with the
-// ball clearly visible) and took ~8 s/frame in WASM, while this one detects
-// the ball at 0.8-0.9 confidence in ~1.7 s/frame.
-export const MODEL_URL = "/models/ball_yolo11.onnx";
-export const INPUT_SIZE = 1088;
-/** Output channel for the "Ball" class (the other class is "Hole"). */
-export const BALL_CHANNEL = 4;
+/** Base URL de Vite (incluye `base` de vite.config.ts, p. ej. /deteccion/). */
+const BASE = import.meta.env.BASE_URL;
+
 /** Plausible ball size: reject boxes wider than this fraction of the frame. */
 export const MAX_BALL_WIDTH_FRACTION = 0.15;
 /**
@@ -21,7 +15,7 @@ export const MAX_BALL_WIDTH_FRACTION = 0.15;
  */
 export const ORT_WASM_PATHS = {
   mjs: ortWasmMjsUrl,
-  wasm: "/ort-wasm/ort-wasm-simd-threaded.wasm",
+  wasm: `${BASE}ort-wasm/ort-wasm-simd-threaded.wasm`,
 };
 
 export interface Letterbox {
@@ -42,7 +36,7 @@ export interface Detection {
 export function computeLetterbox(
   videoW: number,
   videoH: number,
-  size: number = INPUT_SIZE,
+  size: number,
 ): Letterbox {
   const scale = Math.min(size / videoW, size / videoH);
   return {
@@ -51,76 +45,6 @@ export function computeLetterbox(
     offsetX: Math.round((size - videoW * scale) / 2),
     offsetY: Math.round((size - videoH * scale) / 2),
   };
-}
-
-export function decodeYoloOutput(
-  data: Float32Array,
-  dims: readonly number[],
-  confThreshold: number,
-  videoW: number,
-  videoH: number,
-  lb: Letterbox,
-): { detections: Detection[]; maxBallConf: number } {
-  // Expected (1, 4 + nClasses, N): x, y, w, h, then one score per class.
-  // Only the "Ball" channel (index 4) is used. Also handle (1, N, C).
-  let num = 0;
-  let channels = 0;
-  let layout: "cf" | "fc" = "cf"; // cf: (1,C,N), fc: (1,N,C)
-
-  if (dims.length === 3) {
-    const d1 = dims[1]!;
-    const d2 = dims[2]!;
-    if (d1 <= 8 && d2 > d1) {
-      channels = d1;
-      num = d2;
-      layout = "cf";
-    } else if (d2 <= 8 && d1 > d2) {
-      num = d1;
-      channels = d2;
-      layout = "fc";
-    } else {
-      channels = d1;
-      num = d2;
-      layout = "cf";
-    }
-  } else {
-    return { detections: [], maxBallConf: 0 };
-  }
-
-  const dets: Detection[] = [];
-  let maxBallConf = 0;
-  // Map letterboxed model coordinates back to video coordinates.
-  const scaleX = videoW / lb.width;
-  const scaleY = videoH / lb.height;
-
-  for (let i = 0; i < num; i++) {
-    const x = layout === "cf" ? data[0 * num + i]! : data[i * channels + 0]!;
-    const y = layout === "cf" ? data[1 * num + i]! : data[i * channels + 1]!;
-    const w = layout === "cf" ? data[2 * num + i]! : data[i * channels + 2]!;
-    const h = layout === "cf" ? data[3 * num + i]! : data[i * channels + 3]!;
-    const score =
-      layout === "cf" ? data[BALL_CHANNEL * num + i]! : data[i * channels + BALL_CHANNEL]!;
-
-    if (score > maxBallConf) maxBallConf = score;
-    if (score < confThreshold) continue;
-
-    // Reject implausibly large "ball" boxes (board lettering, logos...).
-    if (w * scaleX > MAX_BALL_WIDTH_FRACTION * videoW) continue;
-
-    const x1 = (x - lb.offsetX - w / 2) * scaleX;
-    const y1 = (y - lb.offsetY - h / 2) * scaleY;
-    const x2 = (x - lb.offsetX + w / 2) * scaleX;
-    const y2 = (y - lb.offsetY + h / 2) * scaleY;
-    dets.push({
-      x1: clamp(x1, 0, videoW),
-      y1: clamp(y1, 0, videoH),
-      x2: clamp(x2, 0, videoW),
-      y2: clamp(y2, 0, videoH),
-      score,
-    });
-  }
-
-  return { detections: nms(dets, 0.45), maxBallConf };
 }
 
 function nms(detections: Detection[], iouThreshold: number): Detection[] {
@@ -145,8 +69,8 @@ function iou(a: Detection, b: Detection): number {
   const x2 = Math.max(a.x2, b.x2);
   const y2 = Math.max(a.y2, b.y2);
   const inter = Math.max(0, Math.min(a.x2, x2) - x1) * Math.max(0, Math.min(a.y2, y2) - y1);
-  const areaA = Math.max(0, a.x2 - a.x1) * Math.max(0, a.y2 - a.y1);
-  const areaB = Math.max(0, b.x2 - b.x1) * Math.max(0, b.y2 - b.y1);
+  const areaA = Math.max(0, a.x2 - a.x1) * (a.y2 - a.y1);
+  const areaB = Math.max(0, b.x2 - b.x1) * (b.y2 - b.y1);
   return inter / Math.max(areaA + areaB - inter, 1e-6);
 }
 
@@ -155,19 +79,74 @@ export function clamp(value: number, min: number, max: number): number {
 }
 
 // ---------------------------------------------------------------------------
-// People (players) model: stock YOLOv8n COCO ONNX, class 0 = "person".
+// Ball model: YOLO11n fine-tuned for ball detection (classes 0=Ball, 1=Hole).
+// Needs 1088 px because a broadcast soccer ball is only ~4 px in 1080p.
 // ---------------------------------------------------------------------------
 
-export const PLAYER_MODEL_URL = "/models/yolov8n.onnx";
-export const PLAYER_INPUT_SIZE = 640;
-/** COCO class index for "person" in the YOLOv8n output. */
-export const PERSON_CHANNEL = 4;
+export const BALL_MODEL_URL = `${BASE}models/ball_yolo11.onnx`;
+export const BALL_INPUT_SIZE = 1088;
+/** Output channel for the "Ball" class. */
+export const BALL_CHANNEL = 4;
 
-/**
- * Decode a COCO YOLO output (1, 84, N): x, y, w, h + 80 class scores.
- * Keeps only the "person" class, maps letterbox coords back to video px.
- */
-export function decodePersonOutput(
+export function decodeBallOutput(
+  data: Float32Array,
+  dims: readonly number[],
+  confThreshold: number,
+  videoW: number,
+  videoH: number,
+  lb: Letterbox,
+): { detections: Detection[]; maxBallConf: number } {
+  if (dims.length !== 3) return { detections: [], maxBallConf: 0 };
+  const d1 = dims[1]!;
+  const d2 = dims[2]!;
+  const cf = d1 <= 8 && d2 > d1; // (1,C,N) vs (1,N,C)
+  const channels = cf ? d1 : d2;
+  const num = cf ? d2 : d1;
+  const at = (c: number, i: number) => data[cf ? c * num + i : i * channels + c]!;
+
+  const dets: Detection[] = [];
+  let maxBallConf = 0;
+  const scaleX = videoW / lb.width;
+  const scaleY = videoH / lb.height;
+
+  for (let i = 0; i < num; i++) {
+    const score = at(BALL_CHANNEL, i);
+    if (score > maxBallConf) maxBallConf = score;
+    if (score < confThreshold) continue;
+
+    const x = at(0, i);
+    const y = at(1, i);
+    const w = at(2, i);
+    // Reject implausibly large "ball" boxes (board lettering, logos...).
+    if (w * scaleX > MAX_BALL_WIDTH_FRACTION * videoW) continue;
+    const h = at(3, i);
+    const x1 = (x - lb.offsetX - w / 2) * scaleX;
+    const y1 = (y - lb.offsetY - h / 2) * scaleY;
+    const x2 = (x - lb.offsetX + w / 2) * scaleX;
+    const y2 = (y - lb.offsetY + h / 2) * scaleY;
+    dets.push({
+      x1: clamp(x1, 0, videoW),
+      y1: clamp(y1, 0, videoH),
+      x2: clamp(x2, 0, videoW),
+      y2: clamp(y2, 0, videoH),
+      score,
+    });
+  }
+  return { detections: nms(dets, 0.45), maxBallConf };
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated football detector (YOLO11l int8) used ONLY for players, so
+// goalkeepers and referees are excluded from jersey-colour clustering.
+// Classes: 0=ball, 1=goalkeeper, 2=player, 3=referee.
+// ---------------------------------------------------------------------------
+
+export const PLAYER_MODEL_URL = `${BASE}models/football_int8.onnx`;
+export const PLAYER_INPUT_SIZE = 640;
+/** Output channel for the "player" class in the 8-channel football output. */
+export const PLAYER_CHANNEL = 6;
+
+export function decodePlayerOutput(
   data: Float32Array,
   dims: readonly number[],
   confThreshold: number,
@@ -176,19 +155,23 @@ export function decodePersonOutput(
   lb: Letterbox,
 ): Detection[] {
   if (dims.length !== 3) return [];
-  const channels = dims[1]!;
-  const num = dims[2]!;
-  if (channels < 5) return [];
+  const d1 = dims[1]!;
+  const d2 = dims[2]!;
+  const cf = d1 <= 8 && d2 > d1;
+  const channels = cf ? d1 : d2;
+  const num = cf ? d2 : d1;
+  const at = (c: number, i: number) => data[cf ? c * num + i : i * channels + c]!;
+
   const dets: Detection[] = [];
   const scaleX = videoW / lb.width;
   const scaleY = videoH / lb.height;
   for (let i = 0; i < num; i++) {
-    const score = data[PERSON_CHANNEL * num + i]!;
+    const score = at(PLAYER_CHANNEL, i);
     if (score < confThreshold) continue;
-    const x = data[i]!;
-    const y = data[num + i]!;
-    const w = data[2 * num + i]!;
-    const h = data[3 * num + i]!;
+    const x = at(0, i);
+    const y = at(1, i);
+    const w = at(2, i);
+    const h = at(3, i);
     const x1 = (x - lb.offsetX - w / 2) * scaleX;
     const y1 = (y - lb.offsetY - h / 2) * scaleY;
     const x2 = (x - lb.offsetX + w / 2) * scaleX;
