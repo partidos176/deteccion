@@ -96,7 +96,7 @@ type FrameResult = {
 };
 
 /** Marca de versión visible en el diagnóstico para confirmar qué build se está ejecutando. */
-export const DETECTOR_VERSION = "v6";
+export const DETECTOR_VERSION = "v7";
 
 export interface DetectorDebug {
   version: string;
@@ -779,9 +779,11 @@ export class BallShotDetector implements ShotDetector {
 
     this.calibrateTeams(onPitch.map((p) => p.color), currentTime);
 
-    // Distancia al rectángulo y a los pies (parte baja de la caja). En planos
-    // abiertos un defensor puede solapar el balón en 2D sin tenerlo: los pies
-    // del portador suelen estar mucho más cerca del balón.
+    // Se combina distancia a los pies (parte baja de la caja) y al
+    // rectángulo. Un defensor que solapa el balón en 2D sin tenerlo no debe
+    // ganar por distancia 0 al rectángulo: el peso de los pies decide.
+    // Además se da una pequeña inercia al equipo que ya tenía la posesión para
+    // que un marcador pegado no le robe el balón al portador en cada muestra.
     const ranked = onPitch
       .map((person) => {
         const dx = ball.x < person.x1 ? person.x1 - ball.x : ball.x > person.x2 ? ball.x - person.x2 : 0;
@@ -792,18 +794,25 @@ export class BallShotDetector implements ShotDetector {
           ball.x - (person.x1 + person.x2) / 2,
           ball.y - (person.y2 - h * 0.12),
         );
-        return { person, dist: Math.min(boxDist, feetDist * 0.85) };
+        const baseDist = feetDist * 0.7 + boxDist * 0.3;
+        const team = this.teamOfColor(person.color);
+        const bias =
+          team !== null && this.possessionTeam !== null && team !== this.possessionTeam
+            ? 0.015
+            : 0;
+        return { person, baseDist, score: baseDist + bias, team };
       })
-      .sort((a, b) => a.dist - b.dist);
+      .sort((a, b) => a.score - b.score);
 
     const closest = ranked[0]!;
     for (const candidate of ranked) {
-      if (candidate.dist > this.possessionRadius(candidate.person)) break;
-      if (candidate.dist > closest.dist + 0.04) break;
-      const team = this.teamOfColor(candidate.person.color);
-      if (team !== null) return { ...candidate, team };
+      if (candidate.baseDist > this.possessionRadius(candidate.person)) break;
+      if (candidate.score > closest.score + 0.03) break;
+      if (candidate.team !== null) {
+        return { person: candidate.person, dist: candidate.baseDist, team: candidate.team };
+      }
     }
-    return { ...closest, team: this.teamOfColor(closest.person.color) };
+    return { person: closest.person, dist: closest.baseDist, team: closest.team };
   }
 
   /**
