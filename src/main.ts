@@ -65,7 +65,7 @@ const TARGET_SAMPLE_STEP_SECONDS = 0.45;
 function applyAnalysisPace(): void {
   const target =
     detectionEnabled && adaptSpeedInput.checked && lastInferenceMs > 300
-      ? Math.max(0.2, Math.min(1, TARGET_SAMPLE_STEP_SECONDS / (lastInferenceMs / 1000 + 0.1)))
+      ? Math.max(0.08, Math.min(1, TARGET_SAMPLE_STEP_SECONDS / (lastInferenceMs / 1000 + 0.1)))
       : 1;
   if (target < 0.99 && Math.abs(video.playbackRate - target) > 0.02) {
     video.playbackRate = target;

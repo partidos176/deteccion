@@ -96,7 +96,7 @@ type FrameResult = {
 };
 
 /** Marca de versión visible en el diagnóstico para confirmar qué build se está ejecutando. */
-export const DETECTOR_VERSION = "v5";
+export const DETECTOR_VERSION = "v6";
 
 export interface DetectorDebug {
   version: string;
@@ -424,36 +424,51 @@ export class BallShotDetector implements ShotDetector {
     try {
       const vw = video.videoWidth;
       const vh = video.videoHeight;
-      const [ballBitmap, playerBitmap] = await captureFramePair(video, this.fallbackCanvas);
-      const ballPromise = ballChannel.runFrame(ballBitmap, vw, vh);
-      const playerPromise = playerChannel.ready
-        ? playerChannel.runFrame(playerBitmap, vw, vh)
-        : (playerBitmap.close(), null);
+      this.fallbackCanvas.width = vw;
+      this.fallbackCanvas.height = vh;
+      const fallbackCtx = this.fallbackCanvas.getContext("2d");
+      if (!fallbackCtx) throw new Error("Canvas 2d context unavailable");
+      fallbackCtx.drawImage(video, 0, 0);
+      const ballBitmap = await createImageBitmap(this.fallbackCanvas);
+      let result: FrameResult | null = null;
+      let ballError: string | null = null;
+      try {
+        result = await ballChannel.runFrame(ballBitmap, vw, vh);
+      } catch (err) {
+        ballError = err instanceof Error ? err.message : String(err);
+      }
+      // Umbral de confianza y filtro de logos/marcas de agua.
+      const candidates = (result?.detections ?? []).filter(
+        (d) => d.score >= this.options.confThreshold && !this.isIgnoredSpot(d.x, d.y),
+      );
+      const rawBest = [...candidates].sort((a, b) => b.score - a.score)[0];
 
-      const [ballSettled, playerSettled] = await Promise.allSettled([
-        ballPromise,
-        ...(playerPromise ? [playerPromise] : []),
-      ]);
-
-      const persons =
-        playerSettled?.status === "fulfilled" ? playerSettled.value.persons : undefined;
-      const result = ballSettled.status === "fulfilled" ? ballSettled.value : null;
-      // Descarta marcas de agua / logos que el detector de balón confunde
-      // con el balón porque aparecen inmóviles en el mismo sitio, detecciones
-      // fuera del terreno (gradas/publicidad) y aplica aquí el umbral de
-      // confianza (controlado por la sensibilidad).
-      const freshDetections = (result?.detections ?? []).filter(
-        (d) =>
-          d.score >= this.options.confThreshold &&
-          !this.isIgnoredSpot(d.x, d.y) &&
-          this.ballOnPitch(d.x, d.y, persons),
+      // Una sola inferencia de jugadores: cuando hay balón, se recorta un
+      // 40 % del fotograma a su alrededor (jugadores ~2,5× más grandes en la
+      // entrada de 640 px), lo que rescata al portador en planos abiertos.
+      let persons: WorkerPerson[] | undefined;
+      if (playerChannel.ready) {
+        try {
+          const frame =
+            rawBest != null
+              ? await captureBallCrop(video, rawBest.x, rawBest.y, vw, vh)
+              : await captureFullFrame(video);
+          const playerResult = await playerChannel.runFrame(
+            frame.bitmap,
+            frame.sw,
+            frame.sh,
+          );
+          persons = mapCropPersons(playerResult.persons ?? [], frame, vw, vh);
+        } catch {
+          persons = undefined;
+        }
+      }
+      // Descarta detecciones fuera del terreno (gradas/publicidad) usando
+      // como referencia los jugadores visibles.
+      const freshDetections = candidates.filter((d) =>
+        this.ballOnPitch(d.x, d.y, persons),
       );
       const best = [...freshDetections].sort((a, b) => b.score - a.score)[0];
-      // Aprende posiciones estáticas de todas las candidatas, salvo las que
-      // están junto a un jugador (podría ser el balón parado a sus pies).
-      for (const d of freshDetections) {
-        this.trackStaticSpots(d.x, d.y, currentTime, this.hasPlayerNear(persons, d.x, d.y));
-      }
 
       if (best) {
         this.lastBallPos = { x: best.x, y: best.y, time: currentTime };
@@ -466,6 +481,12 @@ export class BallShotDetector implements ShotDetector {
         (this.lastBallPos && currentTime - this.lastBallPos.time <= POSSESSION_BALL_MAX_AGE
           ? this.lastBallPos
           : null);
+      // Aprende posiciones estáticas de todas las candidatas, salvo las que
+      // están junto a un jugador (podría ser el balón parado a sus pies).
+      for (const d of freshDetections) {
+        this.trackStaticSpots(d.x, d.y, currentTime, this.hasPlayerNear(persons, d.x, d.y));
+      }
+
       const nearest =
         ballForPossession && persons && persons.length > 0
           ? this.nearestPlayer(persons, ballForPossession, currentTime)
@@ -514,9 +535,8 @@ export class BallShotDetector implements ShotDetector {
       };
       this.updatePossession(candidate, currentTime);
 
-      if (ballSettled.status === "rejected") {
-        const msg = ballSettled.reason instanceof Error ? ballSettled.reason.message : String(ballSettled.reason);
-        this.status = `Error inferencia: ${msg.slice(0, 90)}`;
+      if (ballError !== null) {
+        this.status = `Error inferencia: ${ballError.slice(0, 90)}`;
         if (!ballChannel.ready) void this.init().catch(() => undefined);
         return null;
       }
@@ -1267,18 +1287,49 @@ function colorDistance(
  * Snapshot the current video frame onto a canvas and derive two
  * independent ImageBitmaps from it (one per worker).
  */
-async function captureFramePair(
+/** Recorta un 40 % del fotograma centrado en el balón para inferir jugadores a más resolución. */
+async function captureBallCrop(
   video: HTMLVideoElement,
-  canvas: HTMLCanvasElement,
-): Promise<[ImageBitmap, ImageBitmap]> {
-  canvas.width = video.videoWidth;
-  canvas.height = video.videoHeight;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("Canvas 2d context unavailable");
-  ctx.drawImage(video, 0, 0);
-  const first = await createImageBitmap(canvas);
-  const second = await createImageBitmap(canvas);
-  return [first, second];
+  x: number,
+  y: number,
+  videoW: number,
+  videoH: number,
+): Promise<{ bitmap: ImageBitmap; sx: number; sy: number; sw: number; sh: number }> {
+  const sw = Math.max(1, Math.round(videoW * 0.4));
+  const sh = Math.max(1, Math.round(videoH * 0.4));
+  const sx = clamp(Math.round(x * videoW - sw / 2), 0, Math.max(0, videoW - sw));
+  const sy = clamp(Math.round(y * videoH - sh / 2), 0, Math.max(0, videoH - sh));
+  const bitmap = await createImageBitmap(video, sx, sy, sw, sh);
+  return { bitmap, sx, sy, sw, sh };
+}
+
+/** Traslada cajas normalizadas al recorte de vuelta a coordenadas del fotograma completo. */
+function mapCropPersons(
+  persons: WorkerPerson[],
+  crop: { sx: number; sy: number; sw: number; sh: number },
+  videoW: number,
+  videoH: number,
+): WorkerPerson[] {
+  return persons.map((p) => ({
+    ...p,
+    x1: (crop.sx + p.x1 * crop.sw) / videoW,
+    y1: (crop.sy + p.y1 * crop.sh) / videoH,
+    x2: (crop.sx + p.x2 * crop.sw) / videoW,
+    y2: (crop.sy + p.y2 * crop.sh) / videoH,
+  }));
+}
+
+/** Captura el fotograma completo del vídeo como ImageBitmap. */
+async function captureFullFrame(
+  video: HTMLVideoElement,
+): Promise<{ bitmap: ImageBitmap; sx: number; sy: number; sw: number; sh: number }> {
+  return {
+    bitmap: await createImageBitmap(video),
+    sx: 0,
+    sy: 0,
+    sw: video.videoWidth,
+    sh: video.videoHeight,
+  };
 }
 
 /** Más sensibilidad => menor velocidad mínima y menor umbral de confianza. */
