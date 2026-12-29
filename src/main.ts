@@ -1,5 +1,10 @@
 import "./style.css";
-import { createDetector, type PossessionState } from "./detector";
+import {
+  DEFAULT_TEAM_A,
+  DEFAULT_TEAM_B,
+  createDetector,
+  type PossessionState,
+} from "./detector";
 
 function getEl<T extends Element>(selector: string): T {
   const el = document.querySelector<T>(selector);
@@ -37,7 +42,10 @@ const teamSwapBtn = getEl<HTMLButtonElement>("#team-swap");
 const debugEl = getEl<HTMLParagraphElement>("#detector-debug");
 const adaptSpeedInput = getEl<HTMLInputElement>("#adapt-speed");
 
-let manualTeamColors: [[number, number, number], [number, number, number]] | null = null;
+let manualTeamColors: [[number, number, number], [number, number, number]] | null = [
+  [...DEFAULT_TEAM_A] as [number, number, number],
+  [...DEFAULT_TEAM_B] as [number, number, number],
+];
 
 let detector = createDetector({ sensitivity: Number(sensitivityInput.value) });
 const analysisCanvas = document.createElement("canvas");

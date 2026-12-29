@@ -96,7 +96,7 @@ type FrameResult = {
 };
 
 /** Marca de versión visible en el diagnóstico para confirmar qué build se está ejecutando. */
-export const DETECTOR_VERSION = "v7";
+export const DETECTOR_VERSION = "v8";
 
 export interface DetectorDebug {
   version: string;
@@ -129,6 +129,9 @@ const POSSESSION_BALL_MAX_AGE = 0.9;
 const POSSESSION_CONFIRM_SECONDS = 1.4;
 /** Distancia máxima de color de camiseta (cromática + luminancia). */
 const TEAM_COLOR_MAX_DIST = 140;
+/** Colores fijos de este partido (Equipo 1 blanco, Equipo 2 azul marino). */
+export const DEFAULT_TEAM_A: [number, number, number] = [255, 255, 255];
+export const DEFAULT_TEAM_B: [number, number, number] = [14, 3, 94];
 /** Ventana reciente (s de vídeo) usada para medir la velocidad del disparo. */
 const SHOT_WINDOW_SECONDS = 1.2;
 /** Máximo salto de tiempo de vídeo acreditado entre dos análisis consecutivos. */
@@ -302,12 +305,12 @@ export class BallShotDetector implements ShotDetector {
   private evidence: { time: number; candidate: 0 | 1 | null }[] = [];
   /** possessionChanges[0] = veces que el Equipo 1 se quedó con el balón; [1] = Equipo 2. */
   private possessionChanges: [number, number] = [0, 0];
-  private centroidA: [number, number, number] | null = null;
-  private centroidB: [number, number, number] | null = null;
+  private centroidA: [number, number, number] | null = [...DEFAULT_TEAM_A] as [number, number, number];
+  private centroidB: [number, number, number] | null = [...DEFAULT_TEAM_B] as [number, number, number];
   /** Historial reciente de colores de camiseta para recalibrar los dos equipos. */
   private colorHistory: [number, number, number][] = [];
   private lastCalibrationAt = -Infinity;
-  private manualColors = false;
+  private manualColors = true;
   private lastPossessionAt: number | null = null;
   private lastChangeAt: number | null = null;
   private badCalibrationFrames = 0;
