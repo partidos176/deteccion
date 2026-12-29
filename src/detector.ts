@@ -96,7 +96,7 @@ type FrameResult = {
 };
 
 /** Marca de versión visible en el diagnóstico para confirmar qué build se está ejecutando. */
-export const DETECTOR_VERSION = "v4";
+export const DETECTOR_VERSION = "v5";
 
 export interface DetectorDebug {
   version: string;
@@ -121,8 +121,8 @@ const POSSESSION_DIST_FACTOR = 1.7;
 const POSSESSION_MIN_DIST = 0.055;
 const POSSESSION_MAX_DIST = 0.25;
 /** Margen sobre el rectángulo de los jugadores para considerar que el balón sigue en el terreno. */
-const PITCH_MARGIN_X = 0.05;
-const PITCH_MARGIN_Y = 0.08;
+const PITCH_MARGIN_X = 0.06;
+const PITCH_MARGIN_Y = 0.15;
 /** Antigüedad máxima de la última posición del balón para seguir evaluando posesión. */
 const POSSESSION_BALL_MAX_AGE = 0.9;
 /** Tiempo mínimo de evidencia antes de confirmar un cambio de estado. */
@@ -759,12 +759,20 @@ export class BallShotDetector implements ShotDetector {
 
     this.calibrateTeams(onPitch.map((p) => p.color), currentTime);
 
-    // Distancia real del balón al rectángulo del jugador (0 si está dentro).
+    // Distancia al rectángulo y a los pies (parte baja de la caja). En planos
+    // abiertos un defensor puede solapar el balón en 2D sin tenerlo: los pies
+    // del portador suelen estar mucho más cerca del balón.
     const ranked = onPitch
       .map((person) => {
         const dx = ball.x < person.x1 ? person.x1 - ball.x : ball.x > person.x2 ? ball.x - person.x2 : 0;
         const dy = ball.y < person.y1 ? person.y1 - ball.y : ball.y > person.y2 ? ball.y - person.y2 : 0;
-        return { person, dist: Math.hypot(dx, dy) };
+        const boxDist = Math.hypot(dx, dy);
+        const h = person.y2 - person.y1;
+        const feetDist = Math.hypot(
+          ball.x - (person.x1 + person.x2) / 2,
+          ball.y - (person.y2 - h * 0.12),
+        );
+        return { person, dist: Math.min(boxDist, feetDist * 0.85) };
       })
       .sort((a, b) => a.dist - b.dist);
 
