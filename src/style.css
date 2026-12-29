@@ -234,6 +234,13 @@ video {
   transition: width 0.3s ease;
 }
 
+.possession-neutral {
+  margin: 8px 0 0;
+  font-size: 0.85rem;
+  color: #5a6673;
+  font-variant-numeric: tabular-nums;
+}
+
 .possession-changes {
   margin-top: 10px;
   padding-top: 8px;
@@ -403,6 +410,72 @@ video {
   margin: 8px 0 0;
   font-size: 12px;
   color: var(--muted);
+}
+
+.pace-control {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.pace-control input {
+  margin: 1px 0 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.teams-panel {
+  margin-top: 16px;
+}
+
+.team-colors {
+  display: flex;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.team-color-field {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.team-color-field input[type="color"] {
+  width: 42px;
+  height: 28px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+  cursor: pointer;
+}
+
+.team-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.team-actions .btn {
+  flex: 1;
+  font-size: 12px;
+  padding: 7px 10px;
+}
+
+.debug-line {
+  margin: 10px 0 0;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .log-header {

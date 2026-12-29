@@ -5,7 +5,7 @@
 //
 // Protocol (main -> worker):
 //   { type: "load", role: "ball" | "players" }
-//   { type: "frame", id, bitmap, videoW, videoH, confThreshold }
+//   { type: "frame", id, bitmap, videoW, videoH }
 //     bitmap is the full video frame.
 // Protocol (worker -> main):
 //   { type: "ready", role }
@@ -16,6 +16,7 @@
 // { x1, y1, x2, y2, score } plus the average jersey (torso) color [r,g,b].
 import * as ort from "onnxruntime-web/wasm";
 import {
+  BALL_DECODE_FLOOR,
   BALL_INPUT_SIZE,
   BALL_MODEL_URL,
   ORT_WASM_PATHS,
@@ -112,7 +113,6 @@ async function runBall(
   bitmap: ImageBitmap,
   videoW: number,
   videoH: number,
-  confThreshold: number,
 ): Promise<{ detections: unknown[]; maxBallConf: number }> {
   if (!session) throw new Error("Ball session not loaded");
   const img = letterboxPixels(bitmap, videoW, videoH, BALL_INPUT_SIZE);
@@ -124,7 +124,7 @@ async function runBall(
   const { detections, maxBallConf } = decodeBallOutput(
     output.data as Float32Array,
     output.dims,
-    Math.min(confThreshold, 0.25),
+    BALL_DECODE_FLOOR,
     videoW,
     videoH,
     img.lb,
@@ -156,7 +156,7 @@ async function runPlayers(
   const personBoxes = decodePlayerOutput(
     output.data as Float32Array,
     output.dims,
-    0.2,
+    0.15,
     videoW,
     videoH,
     img.lb,
@@ -179,7 +179,6 @@ scope.onmessage = async (event: MessageEvent) => {
     bitmap?: ImageBitmap;
     videoW?: number;
     videoH?: number;
-    confThreshold?: number;
   };
   try {
     if (msg.type === "load") {
@@ -200,18 +199,13 @@ scope.onmessage = async (event: MessageEvent) => {
     }
 
     if (msg.type === "frame" && msg.bitmap && session) {
-      const { bitmap, videoW = 1, videoH = 1, confThreshold = 0.42, id } = msg;
+      const { bitmap, videoW = 1, videoH = 1, id } = msg;
       try {
         if (role === "players") {
           const persons = await runPlayers(bitmap, videoW, videoH);
           scope.postMessage({ type: "result", id, detections: [], maxBallConf: 0, persons });
         } else {
-          const { detections, maxBallConf } = await runBall(
-            bitmap,
-            videoW,
-            videoH,
-            confThreshold,
-          );
+          const { detections, maxBallConf } = await runBall(bitmap, videoW, videoH);
           scope.postMessage({ type: "result", id, detections, maxBallConf });
         }
       } finally {

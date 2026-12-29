@@ -73,7 +73,30 @@
                 <span class="possession-value" id="poss-changes-b">0</span>
               </div>
             </div>
+            <p class="possession-neutral" id="poss-neutral">Neutro: 0% (0:00)</p>
             <p class="sensitivity-hint" id="possession-current">Sin posesión asignada</p>
+          </div>
+
+          <div class="panel teams-panel">
+            <h2>Equipos</h2>
+            <p class="sensitivity-hint">
+              Elige el color de la camiseta de cada equipo (o deja «Automático» para detectarlo).
+            </p>
+            <div class="team-colors">
+              <label class="team-color-field" for="team-a-color">
+                <span>Equipo 1</span>
+                <input id="team-a-color" type="color" value="#e63946" />
+              </label>
+              <label class="team-color-field" for="team-b-color">
+                <span>Equipo 2</span>
+                <input id="team-b-color" type="color" value="#1d3557" />
+              </label>
+            </div>
+            <div class="team-actions">
+              <button id="team-auto" class="btn" type="button">Automático</button>
+              <button id="team-swap" class="btn" type="button">Intercambiar A/B</button>
+            </div>
+            <p class="debug-line" id="detector-debug"></p>
           </div>
 
           <div class="log possession-log">
@@ -107,6 +130,10 @@
             </div>
             <input id="sensitivity" type="range" min="1.5" max="6" step="0.1" value="3.4" />
             <p class="sensitivity-hint">Más baja = detecta más (puede contar pases). Más alta = solo picos fuertes cerca del área.</p>
+            <label class="pace-control" for="adapt-speed">
+              <input id="adapt-speed" type="checkbox" checked />
+              Ajustar la velocidad del vídeo al análisis (más preciso, pero más lento)
+            </label>
           </div>
 
         </section>

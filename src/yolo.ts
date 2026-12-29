@@ -87,6 +87,12 @@ export const BALL_MODEL_URL = `${BASE}models/ball_yolo11.onnx`;
 export const BALL_INPUT_SIZE = 1088;
 /** Output channel for the "Ball" class. */
 export const BALL_CHANNEL = 4;
+/**
+ * El worker decodiza desde un umbral muy bajo para poder informar del mejor
+ * score cerca del fallo (`maxBallConf`); el filtro real según sensibilidad se
+ * aplica en el hilo principal.
+ */
+export const BALL_DECODE_FLOOR = 0.05;
 
 export function decodeBallOutput(
   data: Float32Array,

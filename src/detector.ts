@@ -32,6 +32,10 @@ export interface ShotDetector {
   swapTeams?(): void;
   /** Último diagnóstico de detección, para ajustar colores y umbrales. */
   getDebug?(): DetectorDebug;
+  /** Actualiza la sensibilidad sin reiniciar el seguimiento ni las estadísticas. */
+  setSensitivity?(sensitivity: number): void;
+  /** Notifica un salto en el vídeo para no acreditar tiempo de posesión ficticio. */
+  onSeek?(currentTime: number): void;
 }
 
 /** Accumulated ball possession by inferred team (jersey colour clusters). */
@@ -91,7 +95,11 @@ type FrameResult = {
   persons?: WorkerPerson[];
 };
 
+/** Marca de versión visible en el diagnóstico para confirmar qué build se está ejecutando. */
+export const DETECTOR_VERSION = "v4";
+
 export interface DetectorDebug {
+  version: string;
   ballConf: number;
   players: number;
   nearestDist: number | null;
@@ -99,20 +107,32 @@ export interface DetectorDebug {
   reason: string;
   ballPos: { x: number; y: number } | null;
   nearest: { x: number; y: number; w: number; h: number; color: [number, number, number] } | null;
+  /** Separación en segundos de vídeo entre las dos últimas muestras del balón. */
+  sampleDt: number | null;
+  /** Colores de camiseta calibrados para cada equipo, si los hay. */
+  colors: { a: [number, number, number]; b: [number, number, number] } | null;
 }
 
 // ---------------------------------------------------------------------------
 // Possession tuning
 // ---------------------------------------------------------------------------
 /** Distancia máxima (normalizada) del balón al jugador, proporcional a su altura en pantalla. */
-const POSSESSION_DIST_FACTOR = 1.2;
+const POSSESSION_DIST_FACTOR = 1.7;
+const POSSESSION_MIN_DIST = 0.055;
 const POSSESSION_MAX_DIST = 0.25;
+/** Margen sobre el rectángulo de los jugadores para considerar que el balón sigue en el terreno. */
+const PITCH_MARGIN_X = 0.05;
+const PITCH_MARGIN_Y = 0.08;
 /** Antigüedad máxima de la última posición del balón para seguir evaluando posesión. */
 const POSSESSION_BALL_MAX_AGE = 0.9;
 /** Tiempo mínimo de evidencia antes de confirmar un cambio de estado. */
-const POSSESSION_CONFIRM_SECONDS = 1.8;
-/** Distancia máxima de color de camiseta (cromática + algo de brillo). */
-const TEAM_COLOR_MAX_DIST = 95;
+const POSSESSION_CONFIRM_SECONDS = 1.4;
+/** Distancia máxima de color de camiseta (cromática + luminancia). */
+const TEAM_COLOR_MAX_DIST = 140;
+/** Ventana reciente (s de vídeo) usada para medir la velocidad del disparo. */
+const SHOT_WINDOW_SECONDS = 1.2;
+/** Máximo salto de tiempo de vídeo acreditado entre dos análisis consecutivos. */
+const MAX_TIME_STEP_SECONDS = 6;
 
 // ---------------------------------------------------------------------------
 // Detection workers: ball (1088 px) and players (640 px) run in separate
@@ -178,12 +198,7 @@ class WorkerChannel {
     return this.loading;
   }
 
-  runFrame(
-    bitmap: ImageBitmap,
-    videoW: number,
-    videoH: number,
-    confThreshold: number,
-  ): Promise<FrameResult> {
+  runFrame(bitmap: ImageBitmap, videoW: number, videoH: number): Promise<FrameResult> {
     if (!this.worker || !this.ready) {
       bitmap.close();
       return Promise.reject(new Error("Worker no iniciado"));
@@ -196,9 +211,7 @@ class WorkerChannel {
     const promise = new Promise<FrameResult>((resolve, reject) => {
       this.pending = { id, resolve, reject };
     });
-    this.worker.postMessage({ type: "frame", id, bitmap, videoW, videoH, confThreshold }, [
-      bitmap,
-    ]);
+    this.worker.postMessage({ type: "frame", id, bitmap, videoW, videoH }, [bitmap]);
     // Inference normally takes ~1-3 s. If the worker wedges, time out and
     // discard just this channel so it can be recreated. The timer must be
     // cleared when the frame settles: otherwise a stale timer from an
@@ -285,15 +298,15 @@ export class BallShotDetector implements ShotDetector {
   private teamSeconds: [number, number] = [0, 0];
   private totalAccrued = 0;
   private possessionTeam: 0 | 1 | null = null;
-  /** Estado candidato pendiente de confirmación (null = neutro). */
-  private pendingState: 0 | 1 | null = null;
-  /** Momento del vídeo en que apareció la primera muestra del estado pendiente. */
-  private pendingSince: number | null = null;
-  private pendingCount = 0;
+  /** Evidencia reciente de estado (ventana deslizante, tolera huecos de balón). */
+  private evidence: { time: number; candidate: 0 | 1 | null }[] = [];
   /** possessionChanges[0] = veces que el Equipo 1 se quedó con el balón; [1] = Equipo 2. */
   private possessionChanges: [number, number] = [0, 0];
   private centroidA: [number, number, number] | null = null;
   private centroidB: [number, number, number] | null = null;
+  /** Historial reciente de colores de camiseta para recalibrar los dos equipos. */
+  private colorHistory: [number, number, number][] = [];
+  private lastCalibrationAt = -Infinity;
   private manualColors = false;
   private lastPossessionAt: number | null = null;
   private lastChangeAt: number | null = null;
@@ -301,19 +314,29 @@ export class BallShotDetector implements ShotDetector {
   /** Última posición conocida del balón, para no perder la posesión en huecos de detección. */
   private lastBallPos: { x: number; y: number; time: number } | null = null;
   /** Posiciones fijas detectadas repetidamente (logos/marcas de agua del vídeo). */
-  private staticSpots: { x: number; y: number; firstTime: number; samples: number }[] = [];
+  private staticSpots: {
+    x: number;
+    y: number;
+    firstSeen: number;
+    lastSeen: number;
+    samples: number;
+  }[] = [];
   private ignoredSpots: { x: number; y: number }[] = [];
 
   /** Umbral de tolerancia para considerar que dos posiciones de balón son la misma (norma euclidiana normalizada). */
-  private SPOT_MATCH_DIST = 0.08;
-  /** Número de muestras (no necesariamente consecutivas) en el mismo lugar para considerar que es un punto estático. */
-  private SPOT_SAMPLES_THRESHOLD = 2;
+  private SPOT_MATCH_DIST = 0.06;
+  /** Muestras en el mismo lugar, repartidas en el tiempo, para considerarlo un punto estático. */
+  private SPOT_SAMPLES_THRESHOLD = 4;
+  private SPOT_MIN_SPAN_SECONDS = 2.5;
+  private SPOT_MAX_AGE_SECONDS = 8;
+  private SPOT_MAX_IGNORED = 12;
   /** Posición conocida del logo "SP" en la esquina superior derecha del vídeo (normalizada). */
   private SPOT_LOGO_POS = { x: 0.96, y: 0.05 };
   /** Tolerancia para coincidir con el logo SP (radio normalizado). */
   private SPOT_LOGO_RADIUS = 0.03;
   private segments: PossessionSegment[] = [];
   private debug: DetectorDebug = {
+    version: DETECTOR_VERSION,
     ballConf: 0,
     players: 0,
     nearestDist: null,
@@ -321,6 +344,8 @@ export class BallShotDetector implements ShotDetector {
     reason: "sin analizar",
     ballPos: null,
     nearest: null,
+    sampleDt: null,
+    colors: null,
   };
 
   constructor(
@@ -382,7 +407,6 @@ export class BallShotDetector implements ShotDetector {
       this.lastPossessionAt = null;
       this.lastBallPos = null;
       this.staticSpots = [];
-      this.ignoredSpots = [];
       this.lastChangeAt = null;
       this.clearPending();
       this.segments = this.segments.filter((s) => s.start <= currentTime);
@@ -401,9 +425,9 @@ export class BallShotDetector implements ShotDetector {
       const vw = video.videoWidth;
       const vh = video.videoHeight;
       const [ballBitmap, playerBitmap] = await captureFramePair(video, this.fallbackCanvas);
-      const ballPromise = ballChannel.runFrame(ballBitmap, vw, vh, this.options.confThreshold);
+      const ballPromise = ballChannel.runFrame(ballBitmap, vw, vh);
       const playerPromise = playerChannel.ready
-        ? playerChannel.runFrame(playerBitmap, vw, vh, 0.35)
+        ? playerChannel.runFrame(playerBitmap, vw, vh)
         : (playerBitmap.close(), null);
 
       const [ballSettled, playerSettled] = await Promise.allSettled([
@@ -415,12 +439,21 @@ export class BallShotDetector implements ShotDetector {
         playerSettled?.status === "fulfilled" ? playerSettled.value.persons : undefined;
       const result = ballSettled.status === "fulfilled" ? ballSettled.value : null;
       // Descarta marcas de agua / logos que el detector de balón confunde
-      // con el balón porque aparecen inmóviles en el mismo sitio.
+      // con el balón porque aparecen inmóviles en el mismo sitio, detecciones
+      // fuera del terreno (gradas/publicidad) y aplica aquí el umbral de
+      // confianza (controlado por la sensibilidad).
       const freshDetections = (result?.detections ?? []).filter(
-        (d) => !this.isIgnoredSpot(d.x, d.y),
+        (d) =>
+          d.score >= this.options.confThreshold &&
+          !this.isIgnoredSpot(d.x, d.y) &&
+          this.ballOnPitch(d.x, d.y, persons),
       );
       const best = [...freshDetections].sort((a, b) => b.score - a.score)[0];
-      if (best) this.trackStaticSpots(best.x, best.y, currentTime);
+      // Aprende posiciones estáticas de todas las candidatas, salvo las que
+      // están junto a un jugador (podría ser el balón parado a sus pies).
+      for (const d of freshDetections) {
+        this.trackStaticSpots(d.x, d.y, currentTime, this.hasPlayerNear(persons, d.x, d.y));
+      }
 
       if (best) {
         this.lastBallPos = { x: best.x, y: best.y, time: currentTime };
@@ -435,30 +468,28 @@ export class BallShotDetector implements ShotDetector {
           : null);
       const nearest =
         ballForPossession && persons && persons.length > 0
-          ? this.nearestPlayer(persons, ballForPossession)
+          ? this.nearestPlayer(persons, ballForPossession, currentTime)
           : null;
-      // El radio de control escala con el tamaño del jugador en pantalla:
-      // en planos generales los jugadores son pequeños y un radio fijo
-      // descartaría posesiones reales.
       const playerH = nearest ? nearest.person.y2 - nearest.person.y1 : 0;
-      const maxDist = clamp(playerH * POSSESSION_DIST_FACTOR, 0.035, POSSESSION_MAX_DIST);
+      const maxDist = nearest ? this.possessionRadius(nearest.person) : 0;
       let candidate: 0 | 1 | null = null;
       let reason = "balón fuera de detección";
       if (ballForPossession && persons && persons.length > 0) {
         if (!nearest) reason = "sin jugadores en el campo";
         else if (nearest.dist > maxDist) reason = `balón lejos (${nearest.dist.toFixed(3)} > ${maxDist.toFixed(3)})`;
-        else {
-          candidate = this.teamOfColor(nearest.person.color);
-          reason = candidate === null
-            ? `color no coincide (${nearest.person.color.map(Math.round).join(",")})`
-            : `jugador Equipo ${candidate === 0 ? 1 : 2}`;
+        else if (nearest.team === null) {
+          reason = `color no coincide (${nearest.person.color.map(Math.round).join(",")})`;
+        } else {
+          candidate = nearest.team;
+          reason = `jugador Equipo ${candidate === 0 ? 1 : 2}`;
         }
       } else if (ballForPossession) {
         reason = "sin jugadores detectados";
       }
       this.debug = {
+        version: DETECTOR_VERSION,
         ballConf: result?.maxBallConf ?? 0,
-        players: persons?.length ?? 0,
+        players: this.pitchPlayers(persons).length,
         nearestDist: nearest ? nearest.dist : null,
         candidate,
         reason,
@@ -472,6 +503,14 @@ export class BallShotDetector implements ShotDetector {
               color: nearest.person.color,
             }
           : null,
+        sampleDt:
+          this.samples.length >= 2
+            ? this.samples[this.samples.length - 1]!.time - this.samples[0]!.time
+            : null,
+        colors:
+          this.centroidA && this.centroidB
+            ? { a: [...this.centroidA], b: [...this.centroidB] }
+            : null,
       };
       this.updatePossession(candidate, currentTime);
 
@@ -536,7 +575,7 @@ export class BallShotDetector implements ShotDetector {
   /** Acumula el tiempo transcurrido al equipo que tenía la posesión (o a neutro). */
   private accruePossessionTime(currentTime: number): void {
     if (this.lastPossessionAt != null) {
-      const dt = clamp(currentTime - this.lastPossessionAt, 0, 15);
+      const dt = clamp(currentTime - this.lastPossessionAt, 0, MAX_TIME_STEP_SECONDS);
       this.totalAccrued += dt;
       if (this.possessionTeam != null) {
         this.teamSeconds[this.possessionTeam] += dt;
@@ -578,12 +617,15 @@ export class BallShotDetector implements ShotDetector {
       this.manualColors = true;
       this.centroidA = [...a] as [number, number, number];
       this.centroidB = [...b] as [number, number, number];
+      this.colorHistory = [];
       this.badCalibrationFrames = 0;
       this.clearPending();
     } else {
       this.manualColors = false;
       this.centroidA = null;
       this.centroidB = null;
+      this.colorHistory = [];
+      this.lastCalibrationAt = -Infinity;
       this.possessionTeam = null;
       this.badCalibrationFrames = 0;
       this.clearPending();
@@ -603,7 +645,9 @@ export class BallShotDetector implements ShotDetector {
     const ch = this.possessionChanges;
     this.possessionChanges = [ch[1], ch[0]];
     if (this.possessionTeam !== null) this.possessionTeam = this.possessionTeam === 0 ? 1 : 0;
-    if (this.pendingState !== null) this.pendingState = this.pendingState === 0 ? 1 : 0;
+    for (const e of this.evidence) {
+      if (e.candidate !== null) e.candidate = e.candidate === 0 ? 1 : 0;
+    }
     for (const seg of this.segments) seg.team = seg.team === 0 ? 1 : 0;
   }
 
@@ -617,9 +661,7 @@ export class BallShotDetector implements ShotDetector {
   }
 
   private clearPending(): void {
-    this.pendingState = null;
-    this.pendingSince = null;
-    this.pendingCount = 0;
+    this.evidence = [];
   }
 
   /**
@@ -629,7 +671,7 @@ export class BallShotDetector implements ShotDetector {
    */
   private revertPossessionTime(until: number): void {
     if (this.lastPossessionAt == null || this.possessionTeam == null) return;
-    const dt = clamp(this.lastPossessionAt - until, 0, 15);
+    const dt = clamp(this.lastPossessionAt - until, 0, MAX_TIME_STEP_SECONDS);
     this.teamSeconds[this.possessionTeam] = Math.max(
       0,
       this.teamSeconds[this.possessionTeam] - dt,
@@ -641,18 +683,13 @@ export class BallShotDetector implements ShotDetector {
     this.lastPossessionAt = until;
   }
 
-  /** Devuelve el jugador más cercano al balón y su distancia normalizada. */
-  private nearestPlayer(
-    persons: WorkerPerson[],
-    ball: { x: number; y: number },
-  ): { person: WorkerPerson; dist: number } | null {
-    // Filtro permisivo para planos generales: jugadores pequeños o cerca de
-    // los bordes también cuentan.
-    const onPitch = persons.filter((p) => {
+  /** Filtro permisivo para planos generales: jugadores pequeños o cerca de los bordes también cuentan. */
+  private pitchPlayers(persons: WorkerPerson[] | undefined): WorkerPerson[] {
+    return (persons ?? []).filter((p) => {
       const h = p.y2 - p.y1;
       const w = p.x2 - p.x1;
       return (
-        h >= 0.035 &&
+        h >= 0.025 &&
         h <= 0.65 &&
         w > 0 &&
         w <= 0.32 &&
@@ -661,29 +698,84 @@ export class BallShotDetector implements ShotDetector {
         p.y2 <= 1.02
       );
     });
+  }
+
+  /** Indica si una detección cae sobre (o junto a) un jugador en el campo. */
+  private hasPlayerNear(persons: WorkerPerson[] | undefined, x: number, y: number): boolean {
+    const margin = 0.04;
+    return this.pitchPlayers(persons).some(
+      (p) => x >= p.x1 - margin && x <= p.x2 + margin && y >= p.y1 - margin && y <= p.y2 + margin,
+    );
+  }
+
+  /** Radio de control de posesión, proporcional a la altura del jugador en pantalla. */
+  private possessionRadius(p: WorkerPerson): number {
+    return clamp((p.y2 - p.y1) * POSSESSION_DIST_FACTOR, POSSESSION_MIN_DIST, POSSESSION_MAX_DIST);
+  }
+
+  /**
+   * Comprueba si una detección del balón cae dentro del entorno de los
+   * jugadores en el campo; rechaza falsos positivos en gradas o publicidad.
+   * Sin suficientes jugadores de referencia no se descarta nada.
+   */
+  private ballOnPitch(
+    x: number,
+    y: number,
+    persons: WorkerPerson[] | undefined,
+  ): boolean {
+    const onPitch = this.pitchPlayers(persons);
+    if (onPitch.length < 3) return true;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of onPitch) {
+      minX = Math.min(minX, p.x1);
+      maxX = Math.max(maxX, p.x2);
+      minY = Math.min(minY, p.y1);
+      maxY = Math.max(maxY, p.y2);
+    }
+    return (
+      x >= minX - PITCH_MARGIN_X &&
+      x <= maxX + PITCH_MARGIN_X &&
+      y >= minY - PITCH_MARGIN_Y &&
+      y <= maxY + PITCH_MARGIN_Y
+    );
+  }
+
+  /**
+   * Devuelve el jugador más cercano al balón y su equipo. Si el más cercano
+   * no viste ninguno de los dos colores calibrados (árbitro, portero, sombra),
+   * se prefiere el jugador de equipo más cercano siempre que no esté
+   * claramente más lejos.
+   */
+  private nearestPlayer(
+    persons: WorkerPerson[],
+    ball: { x: number; y: number },
+    currentTime: number,
+  ): { person: WorkerPerson; dist: number; team: 0 | 1 | null } | null {
+    const onPitch = this.pitchPlayers(persons);
     if (onPitch.length === 0) return null;
 
-    this.calibrateTeams(onPitch.map((p) => p.color));
+    this.calibrateTeams(onPitch.map((p) => p.color), currentTime);
 
-    // Distancia al jugador más cercano: se mide al rectángulo y al centro,
-    // porque el balón a los pies suele caer justo fuera de la caja.
-    let nearest: WorkerPerson | null = null;
-    let bestDist = Infinity;
-    for (const p of onPitch) {
-      const dx = ball.x < p.x1 ? p.x1 - ball.x : ball.x > p.x2 ? ball.x - p.x2 : 0;
-      const dy = ball.y < p.y1 ? p.y1 - ball.y : ball.y > p.y2 ? ball.y - p.y2 : 0;
-      const boxDist = Math.hypot(dx, dy);
-      const centerDist = Math.hypot(
-        ball.x - (p.x1 + p.x2) / 2,
-        ball.y - (p.y1 + p.y2) / 2,
-      );
-      const dist = Math.min(boxDist, centerDist * 0.7);
-      if (dist < bestDist) {
-        bestDist = dist;
-        nearest = p;
-      }
+    // Distancia real del balón al rectángulo del jugador (0 si está dentro).
+    const ranked = onPitch
+      .map((person) => {
+        const dx = ball.x < person.x1 ? person.x1 - ball.x : ball.x > person.x2 ? ball.x - person.x2 : 0;
+        const dy = ball.y < person.y1 ? person.y1 - ball.y : ball.y > person.y2 ? ball.y - person.y2 : 0;
+        return { person, dist: Math.hypot(dx, dy) };
+      })
+      .sort((a, b) => a.dist - b.dist);
+
+    const closest = ranked[0]!;
+    for (const candidate of ranked) {
+      if (candidate.dist > this.possessionRadius(candidate.person)) break;
+      if (candidate.dist > closest.dist + 0.04) break;
+      const team = this.teamOfColor(candidate.person.color);
+      if (team !== null) return { ...candidate, team };
     }
-    return nearest ? { person: nearest, dist: bestDist } : null;
+    return { ...closest, team: this.teamOfColor(closest.person.color) };
   }
 
   /**
@@ -692,34 +784,31 @@ export class BallShotDetector implements ShotDetector {
    * suelto / no es de ningún equipo (estado neutro, que no suma tiempo a nadie).
    */
   private updatePossession(candidate: 0 | 1 | null, currentTime: number): void {
+    this.evidence.push({ time: currentTime, candidate });
+    this.evidence = this.evidence.filter((e) => currentTime - e.time <= 2.5);
     if (candidate === this.possessionTeam) {
       this.clearPending();
       return;
     }
-    if (this.pendingState !== candidate) {
-      this.pendingState = candidate;
-      this.pendingSince = currentTime;
-      this.pendingCount = 1;
-    } else {
-      this.pendingCount++;
-    }
+    const votes = this.evidence.filter((e) => e.candidate === candidate);
+    const firstAt = votes[0]?.time;
+    const span = firstAt !== undefined ? currentTime - firstAt : 0;
 
-    // Confirmación anti-parpadeo: entrar/salir de neutro o cambiar de equipo
-    // dentro de la ventana de rebote exige evidencia repetida o sostenida;
-    // fuera de esa ventana, el primer equipo con el balón se admite enseguida.
-    const inBounceWindow =
-      this.lastChangeAt !== null && currentTime - this.lastChangeAt < 1.5;
-    const needsConfirmation =
-      candidate === null || (this.possessionTeam !== null && inBounceWindow);
+    // Anti-parpadeo con evidencia en ventana deslizante: no exige muestras
+    // consecutivas, así que un cambio de equipo con huecos de detección del
+    // balón (p. ej. Equipo 2 → sin balón → Equipo 1) sí se confirma.
+    const firstPossession =
+      this.possessionTeam === null && this.lastChangeAt === null && candidate !== null;
     const confirmed =
-      !needsConfirmation ||
-      this.pendingCount >= 2 ||
-      (this.pendingSince !== null && currentTime - this.pendingSince >= POSSESSION_CONFIRM_SECONDS);
+      firstPossession ||
+      (votes.length >= 2 &&
+        (votes.length >= this.evidence.length * 0.6 ||
+          span >= POSSESSION_CONFIRM_SECONDS));
     if (!confirmed) return;
 
     // Se backdatea al inicio de la evidencia para no acreditar de más al
     // equipo anterior mientras se confirmaba el cambio.
-    const effectiveTime = this.pendingSince ?? currentTime;
+    const effectiveTime = firstAt ?? currentTime;
     this.revertPossessionTime(effectiveTime);
     if (candidate === null) {
       this.possessionTeam = null;
@@ -730,45 +819,70 @@ export class BallShotDetector implements ShotDetector {
   }
 
   /**
-   * Calibra los dos colores de camiseta a partir de todos los jugadores
-   * visibles: siembra con el par más distante, refina con k-means y
-   * re-siembra si los centroides quedaron mal situados.
+   * Calibra los dos colores de camiseta con un historial reciente de jugadores
+   * visibles: si al principio solo aparecía un equipo, la recalibración
+   * descubre el segundo en cuanto entra en pantalla.
    */
-  private calibrateTeams(colors: [number, number, number][]): void {
+  private calibrateTeams(
+    colors: [number, number, number][],
+    currentTime: number,
+  ): void {
     if (colors.length === 0 || this.manualColors) return;
+    this.colorHistory.push(...colors);
+    if (this.colorHistory.length > 160) {
+      this.colorHistory.splice(0, this.colorHistory.length - 160);
+    }
     if (!this.centroidA || !this.centroidB) {
-      this.reseedTeams(colors);
+      this.reseedTeams(this.colorHistory);
+      this.lastCalibrationAt = currentTime;
       return;
     }
 
-    let sumA: [number, number, number] = [0, 0, 0];
-    let sumB: [number, number, number] = [0, 0, 0];
-    let nA = 0;
-    let nB = 0;
+    // Los dos centroides casi idénticos significan que se fijaron en dos
+    // tonos del mismo kit: se re-siembra de inmediato con el historial.
+    if (colorDistance(this.centroidA, this.centroidB) < 25) {
+      this.reseedTeams(this.colorHistory);
+      this.lastCalibrationAt = currentTime;
+      return;
+    }
+
+    // Cada ~2 s se comprueba si otro par de centroides explica mejor todos
+    // los colores vistos (p. ej. aparece el segundo equipo). Se alinean con
+    // los actuales para no intercambiar Equipo 1 y Equipo 2.
+    if (currentTime - this.lastCalibrationAt >= 2.0 && this.colorHistory.length >= 6) {
+      this.lastCalibrationAt = currentTime;
+      const currentCoverage = this.coverage(this.centroidA, this.centroidB);
+      const candidate = this.computeTeamCentroids(this.colorHistory);
+      if (candidate) {
+        const [a, b] = this.alignCentroids(candidate[0], candidate[1]);
+        if (this.coverage(a, b) > currentCoverage + 0.08) {
+          this.centroidA = a;
+          this.centroidB = b;
+          this.possessionTeam = null;
+          this.clearPending();
+          this.badCalibrationFrames = 0;
+          return;
+        }
+      }
+    }
+
+    const groupA: [number, number, number][] = [];
+    const groupB: [number, number, number][] = [];
     for (const c of colors) {
       const dA = colorDistance(c, this.centroidA);
       const dB = colorDistance(c, this.centroidB);
       if (Math.min(dA, dB) > 115) continue; // árbitro / portero / otro kit
-      if (dA <= dB) {
-        sumA[0] += c[0];
-        sumA[1] += c[1];
-        sumA[2] += c[2];
-        nA++;
-      } else {
-        sumB[0] += c[0];
-        sumB[1] += c[1];
-        sumB[2] += c[2];
-        nB++;
-      }
+      (dA <= dB ? groupA : groupB).push(c);
     }
-    // Solo si durante varios análisis seguidos casi todos los jugadores
-    // caen en un solo grupo se considera que la calibración era errónea:
-    // en planos cerrados puede verse temporalmente un solo equipo y no
-    // conviene borrar la posesión por un fotograma aislado.
-    if (colors.length >= 6 && Math.min(nA, nB) < colors.length * 0.08) {
+    const nA = groupA.length;
+    const nB = groupB.length;
+    // Si muchos jugadores visibles no encajan con ningún centroide durante
+    // varios análisis, la calibración era errónea: se re-siembra.
+    const unmatched = colors.length - nA - nB;
+    if (colors.length >= 4 && (unmatched >= colors.length * 0.35 || Math.min(nA, nB) < colors.length * 0.08)) {
       this.badCalibrationFrames++;
-      if (this.badCalibrationFrames >= 4) {
-        this.reseedTeams(colors);
+      if (this.badCalibrationFrames >= 3) {
+        this.reseedTeams(this.colorHistory);
         this.possessionTeam = null;
         this.clearPending();
         this.badCalibrationFrames = 0;
@@ -777,64 +891,122 @@ export class BallShotDetector implements ShotDetector {
     } else {
       this.badCalibrationFrames = 0;
     }
-    if (nA > 0) this.updateCentroid("A", [sumA[0] / nA, sumA[1] / nA, sumA[2] / nA]);
-    if (nB > 0) this.updateCentroid("B", [sumB[0] / nB, sumB[1] / nB, sumB[2] / nB]);
+    // La mediana resiste mejor que la media un jugador mal recortado o iluminado.
+    if (nA > 0) this.updateCentroid("A", channelMedian(groupA));
+    if (nB > 0) this.updateCentroid("B", channelMedian(groupB));
+  }
+
+  /** Fracción del historial que coincide con alguno de los dos centroides. */
+  private coverage(
+    a: [number, number, number],
+    b: [number, number, number],
+  ): number {
+    if (this.colorHistory.length === 0) return 0;
+    let covered = 0;
+    for (const c of this.colorHistory) {
+      if (Math.min(colorDistance(c, a, 0.45), colorDistance(c, b, 0.45)) <= TEAM_COLOR_MAX_DIST) covered++;
+    }
+    return covered / this.colorHistory.length;
+  }
+
+  /** Mantiene la etiqueta Equipo 1/2 al adoptar un par de centroides nuevo. */
+  private alignCentroids(
+    a: [number, number, number],
+    b: [number, number, number],
+  ): [[number, number, number], [number, number, number]] {
+    const refA = this.centroidA;
+    const refB = this.centroidB;
+    if (!refA || !refB) return [a, b];
+    const same = colorDistance(a, refA) + colorDistance(b, refB);
+    const swapped = colorDistance(a, refB) + colorDistance(b, refA);
+    return swapped < same ? [b, a] : [a, b];
+  }
+
+  /** Siembra los dos equipos con k-means sobre el historial de colores. */
+  private reseedTeams(colors: [number, number, number][]): void {
+    const pair = this.computeTeamCentroids(colors);
+    if (!pair) return;
+    const [a, b] = this.alignCentroids(pair[0], pair[1]);
+    this.centroidA = a;
+    this.centroidB = b;
   }
 
   /**
-   * Siembra los dos equipos con k-means sobre todos los jugadores visibles:
-   * parte del par más separado y converge a los dos grupos mayoritarios,
-   * evitando que un árbitro o portero de color atípico ocupe un centroide.
+   * Par de centroides más separados tras descartar colores aislados y aplicar
+   * k-means con medianas. Primero prioriza cromaticidad (invariante a sombras);
+   * si los dos kits son poco saturados (blanco/gris/negro) reintenta dando más
+   * peso a la luminancia. Devuelve null si no hay dos grupos diferenciados.
    */
-  private reseedTeams(colors: [number, number, number][]): void {
+  private computeTeamCentroids(
+    colors: [number, number, number][],
+  ): [[number, number, number], [number, number, number]] | null {
+    return (
+      this.clusterCentroids(colors, 0.25, 40) ?? this.clusterCentroids(colors, 0.9, 45)
+    );
+  }
+
+  private clusterCentroids(
+    colors: [number, number, number][],
+    lumWeight: number,
+    minSeparation: number,
+  ): [[number, number, number], [number, number, number]] | null {
+    const dist = (x: [number, number, number], y: [number, number, number]) =>
+      colorDistance(x, y, lumWeight);
+    const minNeighbors = Math.min(2, Math.max(0, colors.length - 1));
+    const pool = colors.filter(
+      (c) => colors.filter((o) => dist(c, o) < 70).length >= minNeighbors,
+    );
+    const seeds = pool.length >= 2 ? pool : colors;
     let bestPair: [[number, number, number], [number, number, number]] | null = null;
     let maxDist = 0;
-    for (let i = 0; i < colors.length; i++) {
-      for (let j = i + 1; j < colors.length; j++) {
-        const d = colorDistance(colors[i]!, colors[j]!);
+    for (let i = 0; i < seeds.length; i++) {
+      for (let j = i + 1; j < seeds.length; j++) {
+        const d = dist(seeds[i]!, seeds[j]!);
         if (d > maxDist) {
           maxDist = d;
-          bestPair = [colors[i]!, colors[j]!];
+          bestPair = [seeds[i]!, seeds[j]!];
         }
       }
     }
-    if (!bestPair) return;
+    if (!bestPair) return null;
     let a: [number, number, number] = [...bestPair[0]] as [number, number, number];
     let b: [number, number, number] = [...bestPair[1]] as [number, number, number];
-    for (let iter = 0; iter < 4; iter++) {
-      let sumA: [number, number, number] = [0, 0, 0];
-      let sumB: [number, number, number] = [0, 0, 0];
-      let nA = 0;
-      let nB = 0;
+    let groupA: [number, number, number][] = [];
+    let groupB: [number, number, number][] = [];
+    for (let iter = 0; iter < 5; iter++) {
+      groupA = [];
+      groupB = [];
       for (const c of colors) {
-        if (colorDistance(c, a) <= colorDistance(c, b)) {
-          sumA[0] += c[0];
-          sumA[1] += c[1];
-          sumA[2] += c[2];
-          nA++;
-        } else {
-          sumB[0] += c[0];
-          sumB[1] += c[1];
-          sumB[2] += c[2];
-          nB++;
-        }
+        (dist(c, a) <= dist(c, b) ? groupA : groupB).push(c);
       }
-      if (nA === 0 || nB === 0) break;
-      a = [sumA[0] / nA, sumA[1] / nA, sumA[2] / nA];
-      b = [sumB[0] / nB, sumB[1] / nB, sumB[2] / nB];
+      if (groupA.length === 0 || groupB.length === 0) break;
+      a = channelMedian(groupA);
+      b = channelMedian(groupB);
     }
-    // Aún no hay dos kits suficientemente diferenciados en pantalla.
-    if (colorDistance(a, b) < 30) return;
-    this.centroidA = a;
-    this.centroidB = b;
+    // Exigen dos grupos populationes y suficientemente separados: evita
+    // dividir un único kit en dos tonos por sombras o recortes.
+    const minGroupSize = Math.max(2, Math.floor(colors.length * 0.12));
+    if (
+      Math.min(groupA.length, groupB.length) < minGroupSize ||
+      dist(a, b) < minSeparation
+    ) {
+      return null;
+    }
+    return [a, b];
   }
 
   /** Asigna un color de camiseta a uno de los dos equipos calibrados. */
   private teamOfColor(color: [number, number, number]): 0 | 1 | null {
     if (!this.centroidA || !this.centroidB) return null;
-    const distA = colorDistance(color, this.centroidA);
-    const distB = colorDistance(color, this.centroidB);
-    if (Math.min(distA, distB) > TEAM_COLOR_MAX_DIST) return null;
+    const distA = colorDistance(color, this.centroidA, 0.45);
+    const distB = colorDistance(color, this.centroidB, 0.45);
+    const best = Math.min(distA, distB);
+    if (best > TEAM_COLOR_MAX_DIST) return null;
+    // Si ambos están lejos y casi igual de cerca, es un color ambiguo
+    // (árbitro, sombra, recorte), no la camiseta de un equipo.
+    if (best > TEAM_COLOR_MAX_DIST * 0.65 && Math.max(distA, distB) / Math.max(best, 1) < 1.4) {
+      return null;
+    }
     return distA <= distB ? 0 : 1;
   }
 
@@ -874,84 +1046,138 @@ export class BallShotDetector implements ShotDetector {
   }
 
   /**
-   * Registra una nueva posición de balón para detectar puntos estáticos.
-   * Si la misma posición se detecta SPOT_SAMPLES_THRESHOLD veces seguidas,
-   * se añade a la lista de puntos ignorados (ignoredSpots).
+   * Registra una posición de balón candidata para detectar marcas estáticas.
+   * Se ignora de forma persistente solo si aparece repetidamente en el mismo
+   * lugar a lo largo de al menos SPOT_MIN_SPAN_SECONDS, y nunca si coincide con
+   * un jugador (sería el balón quieto a sus pies).
    */
-  private trackStaticSpots(x: number, y: number, currentTime: number): void {
-    // Buscar si ya existe una entrada cercana en staticSpots
-    let found = false;
+  private trackStaticSpots(
+    x: number,
+    y: number,
+    currentTime: number,
+    nearPlayer: boolean,
+  ): void {
+    if (nearPlayer) return;
+    this.staticSpots = this.staticSpots.filter(
+      (spot) => currentTime - spot.lastSeen <= this.SPOT_MAX_AGE_SECONDS,
+    );
+    const matchDistSq = this.SPOT_MATCH_DIST * this.SPOT_MATCH_DIST;
+    let matched: (typeof this.staticSpots)[number] | undefined;
     for (const spot of this.staticSpots) {
       const dx = x - spot.x;
       const dy = y - spot.y;
-      if (dx * dx + dy * dy <= this.SPOT_MATCH_DIST * this.SPOT_MATCH_DIST) {
-        spot.samples++;
-        // Mantener firstTime como la primera vez que se vio
-        if (spot.firstTime === undefined || currentTime < spot.firstTime) {
-          spot.firstTime = currentTime;
-        }
-        found = true;
+      if (dx * dx + dy * dy <= matchDistSq) {
+        matched = spot;
         break;
       }
     }
-    if (!found && this.staticSpots.length < 8) {
-      // Nueva posición desconocida: añadir al seguimiento
-      this.staticSpots.push({ x, y, firstTime: currentTime, samples: 1 });
+    if (matched) {
+      // Media móvil para tolerar un par de píxeles de temblor del logo.
+      matched.x = (matched.x * matched.samples + x) / (matched.samples + 1);
+      matched.y = (matched.y * matched.samples + y) / (matched.samples + 1);
+      matched.samples++;
+      matched.lastSeen = currentTime;
+    } else if (this.staticSpots.length < 10) {
+      this.staticSpots.push({ x, y, firstSeen: currentTime, lastSeen: currentTime, samples: 1 });
     }
-    // Limpiar entradas viejas (>6 seg sin avistamiento)
-    this.staticSpots = this.staticSpots.filter(
-      (spot) => currentTime - (spot.firstTime ?? currentTime) <= 6,
-    );
-    // Consolidar: pasar las que superan el umbral a ignoredSpots
-    this.ignoredSpots = [];
-    for (const spot of this.staticSpots) {
-      if (spot.samples >= this.SPOT_SAMPLES_THRESHOLD) {
-        this.ignoredSpots.push({ x: spot.x, y: spot.y });
+    // Consolidar puntos estáticos: ignoredSpots se conserva entre fotogramas.
+    this.staticSpots = this.staticSpots.filter((spot) => {
+      if (
+        spot.samples >= this.SPOT_SAMPLES_THRESHOLD &&
+        spot.lastSeen - spot.firstSeen >= this.SPOT_MIN_SPAN_SECONDS
+      ) {
+        const alreadyIgnored = this.ignoredSpots.some((ig) => {
+          const dx = ig.x - spot.x;
+          const dy = ig.y - spot.y;
+          return dx * dx + dy * dy <= matchDistSq;
+        });
+        if (!alreadyIgnored && this.ignoredSpots.length < this.SPOT_MAX_IGNORED) {
+          this.ignoredSpots.push({ x: spot.x, y: spot.y });
+        }
+        return false;
       }
-    }
-    // Mantener solo las que aún no alcanzaron el umbral
-    this.staticSpots = this.staticSpots.filter(
-      (spot) => spot.samples < this.SPOT_SAMPLES_THRESHOLD,
-    );
+      return true;
+    });
   }
 
+  /**
+   * Busca el par de muestras reciente (<= SHOT_WINDOW_SECONDS) que mejor
+   * encaje con un disparo hacia portería. Evaluar pares en lugar de todo el
+   * búfer evita que la construcción lenta previa diluya la velocidad del chute.
+   */
   private detectShotTowardGoal(): ShotEvent | null {
     if (this.samples.length < 2) return null;
-    const first = this.samples[0];
-    const last = this.samples[this.samples.length - 1];
-    const dt = last!.time - first!.time;
-    if (dt < 0.12 || dt > 4.0) return null;
+    const lastTime = this.samples[this.samples.length - 1]!.time;
+    let best: { time: number; speed: number; confidence: number; direction: string } | null = null;
 
-    const dx = last!.x - first!.x;
-    const dy = last!.y - first!.y;
-    const vx = dx / dt; // normalized widths per second
-    const vy = dy / dt;
-    const speed = Math.sqrt(vx * vx + vy * vy);
+    for (let i = 0; i < this.samples.length; i++) {
+      const a = this.samples[i]!;
+      if (lastTime - a.time > SHOT_WINDOW_SECONDS) continue;
+      for (let j = i + 1; j < this.samples.length; j++) {
+        const b = this.samples[j]!;
+        const dt = b.time - a.time;
+        if (dt < 0.12 || dt > SHOT_WINDOW_SECONDS) continue;
 
-    if (speed < this.options.minSpeed) return null;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const vx = dx / dt; // normalized widths per second
+        const vy = dy / dt;
+        const speed = Math.hypot(vx, vy);
+        if (speed < this.options.minSpeed) continue;
 
-    // Lateral TV: shots toward goal move strongly toward left or right edge.
-    const towardLeftGoal = vx < -this.options.minSpeed * 0.7 && last!.x < 0.38;
-    const towardRightGoal = vx > this.options.minSpeed * 0.7 && last!.x > 0.62;
-    if (!towardLeftGoal && !towardRightGoal) return null;
+        // En cámara lateral, el chute se acerca rápidamente a la portería.
+        const towardLeftGoal = vx < -this.options.minSpeed * 0.55 && b.x < 0.40;
+        const towardRightGoal = vx > this.options.minSpeed * 0.55 && b.x > 0.60;
+        if (!towardLeftGoal && !towardRightGoal) continue;
+        // La portería está en la franja central del terreno; balones muy
+        // arriba/abajo suelen ser falsos positivos o centros altos.
+        if (b.y <= 0.20 || b.y >= 0.80) continue;
+        if (a.x <= 0.04 || a.x >= 0.96) continue;
+        if (Math.abs(dx) < 0.05) continue;
+        if (Math.abs(vx) < Math.abs(vy) * 0.5) continue;
 
-    // Goal band vertically.
-    const inGoalBand = last!.y > 0.15 && last!.y < 0.85;
-    const startedOutsideGoalMouth = first!.x > 0.12 && first!.x < 0.88;
-    if (!inGoalBand || !startedOutsideGoalMouth) return null;
+        const confidence = clamp(
+          (speed - this.options.minSpeed) / Math.max(this.options.minSpeed, 0.01),
+          0.25,
+          0.99,
+        );
+        if (!best || speed > best.speed) {
+          best = {
+            time: b.time,
+            speed,
+            confidence,
+            direction: towardLeftGoal ? "izquierda" : "derecha",
+          };
+        }
+      }
+    }
+    return best
+      ? {
+          time: best.time,
+          confidence: best.confidence,
+          label: `Chute a puerta (auto, hacia portería ${best.direction})`,
+        }
+      : null;
+  }
 
-    // Require enough horizontal travel to avoid jitter.
-    if (Math.abs(dx) < 0.07) return null;
-    // Must be predominantly horizontal toward goal.
-    if (Math.abs(vx) < Math.abs(vy) * 0.55) return null;
+  setSensitivity(sensitivity: number): void {
+    const { minSpeed, confThreshold } = sensitivityToOptions(sensitivity);
+    this.options.minSpeed = minSpeed;
+    this.options.confThreshold = confThreshold;
+  }
 
-    const confidence = clamp((speed - this.options.minSpeed) / Math.max(this.options.minSpeed, 0.01), 0.25, 0.99);
-    const direction = towardLeftGoal ? "izquierda" : "derecha";
-    return {
-      time: last!.time,
-      confidence,
-      label: `Chute a puerta (auto, hacia portería ${direction})`,
-    };
+  /** Cierra el tramo anterior y evita acreditar el tiempo saltado en un seek. */
+  onSeek(currentTime: number): void {
+    const current = this.segments[this.segments.length - 1];
+    if (current && current.end === null) {
+      current.end = Math.max(current.start, this.lastPossessionAt ?? currentTime);
+    }
+    this.lastPossessionAt = currentTime;
+    this.lastCalibrationAt = currentTime;
+    this.samples = [];
+    this.lastBallPos = null;
+    this.staticSpots = [];
+    this.clearPending();
   }
 
   reset(): void {
@@ -967,15 +1193,43 @@ export class BallShotDetector implements ShotDetector {
       this.centroidA = null;
       this.centroidB = null;
     }
+    this.colorHistory = [];
+    this.lastCalibrationAt = -Infinity;
     this.lastPossessionAt = null;
     this.lastChangeAt = null;
     this.badCalibrationFrames = 0;
     this.lastBallPos = null;
+    this.staticSpots = [];
+    this.ignoredSpots = [];
     this.segments = [];
+    this.debug = {
+      version: DETECTOR_VERSION,
+      ballConf: 0,
+      players: 0,
+      nearestDist: null,
+      candidate: null,
+      reason: "sin analizar",
+      ballPos: null,
+      nearest: null,
+      sampleDt: null,
+      colors: null,
+    };
     if (ballChannel.ready && playerChannel.ready) {
       this.status = "Modelos listos (detectando...)";
     }
   }
+}
+
+/** Mediana por canal de un grupo de colores, robusta ante valores atípicos. */
+function channelMedian(colors: [number, number, number][]): [number, number, number] {
+  const median = (channel: 0 | 1 | 2): number => {
+    const values = colors.map((c) => c[channel]).sort((a, b) => a - b);
+    const mid = Math.floor(values.length / 2);
+    return values.length % 2 === 1
+      ? values[mid]!
+      : (values[mid - 1]! + values[mid]!) / 2;
+  };
+  return [median(0), median(1), median(2)];
 }
 
 /**
@@ -986,6 +1240,7 @@ export class BallShotDetector implements ShotDetector {
 function colorDistance(
   a: [number, number, number],
   b: [number, number, number],
+  lumWeight = 0.25,
 ): number {
   const sumA = a[0] + a[1] + a[2] || 1;
   const sumB = b[0] + b[1] + b[2] || 1;
@@ -994,7 +1249,10 @@ function colorDistance(
   const db = a[2] / sumA - b[2] / sumB;
   const chroma = Math.hypot(dr, dg, db) * 255;
   const lum = Math.abs(sumA - sumB) / 3;
-  return chroma + lum * 0.25;
+  // La cromaticidad ignora sombras en colores claros, pero amplifica ruido en
+  // colores oscuros saturados (azul/negro). Se toma la menor de la distancia
+  // cromática y una distancia RGB escalada para cubrir ambos casos.
+  return Math.min(chroma + lum * lumWeight, Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]) * 0.6);
 }
 
 /**
@@ -1015,11 +1273,19 @@ async function captureFramePair(
   return [first, second];
 }
 
+/** Más sensibilidad => menor velocidad mínima y menor umbral de confianza. */
+function sensitivityToOptions(sensitivity: number): {
+  minSpeed: number;
+  confThreshold: number;
+} {
+  return {
+    minSpeed: clamp(0.24 - (sensitivity - 3.4) * 0.06, 0.12, 0.55),
+    confThreshold: clamp(0.42 - (sensitivity - 3.4) * 0.05, 0.15, 0.5),
+  };
+}
+
 export function createDetector(options?: { sensitivity?: number }): ShotDetector {
-  const sensitivity = options?.sensitivity ?? 3.4;
-  // Higher sensitivity => lower min speed / lower conf threshold.
-  const minSpeed = clamp(1.6 - (sensitivity - 3.4) * 0.2, 0.6, 2.0);
-  const confThreshold = clamp(0.42 - (sensitivity - 3.4) * 0.05, 0.15, 0.5);
+  const { minSpeed, confThreshold } = sensitivityToOptions(options?.sensitivity ?? 3.4);
   return new BallShotDetector({
     cooldownSeconds: 4,
     minSpeed,

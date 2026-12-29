@@ -35,6 +35,7 @@ const teamBColorInput = getEl<HTMLInputElement>("#team-b-color");
 const teamAutoBtn = getEl<HTMLButtonElement>("#team-auto");
 const teamSwapBtn = getEl<HTMLButtonElement>("#team-swap");
 const debugEl = getEl<HTMLParagraphElement>("#detector-debug");
+const adaptSpeedInput = getEl<HTMLInputElement>("#adapt-speed");
 
 let manualTeamColors: [[number, number, number], [number, number, number]] | null = null;
 
@@ -47,9 +48,33 @@ let detectionEnabled = false;
 let rafId: number | null = null;
 let lastAnalysisTime = -1;
 let analyzing = false;
+let lastInferenceMs = 0;
+let paceAdapted = false;
 
 /** Analyze roughly every N seconds of video time. */
 const ANALYSIS_INTERVAL_SECONDS = 0.25;
+/** Video seconds que deben transcurrir como máximo entre muestras del balón. */
+const TARGET_SAMPLE_STEP_SECONDS = 0.45;
+
+/**
+ * La inferencia WASM tarda ~1-3 s por fotograma: a velocidad 1x el vídeo
+ * avanzaría varios segundos entre muestras y se perderían chutes y cambios de
+ * posesión. Ralentizar la reproducción al ritmo que el navegador puede analizar
+ * mantiene el muestreo denso sin saltarse jugadas.
+ */
+function applyAnalysisPace(): void {
+  const target =
+    detectionEnabled && adaptSpeedInput.checked && lastInferenceMs > 300
+      ? Math.max(0.2, Math.min(1, TARGET_SAMPLE_STEP_SECONDS / (lastInferenceMs / 1000 + 0.1)))
+      : 1;
+  if (target < 0.99 && Math.abs(video.playbackRate - target) > 0.02) {
+    video.playbackRate = target;
+    paceAdapted = true;
+  } else if (target === 1 && paceAdapted) {
+    video.playbackRate = 1;
+    paceAdapted = false;
+  }
+}
 
 function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
@@ -189,9 +214,10 @@ function syncStatus(): void {
   renderPossession();
   const dbg = detector.getDebug?.();
   debugEl.textContent = dbg
-    ? `Balón ${Math.round(dbg.ballConf * 100)}%${dbg.ballPos ? ` (${dbg.ballPos.x.toFixed(2)},${dbg.ballPos.y.toFixed(2)})` : ""} · ${dbg.players} jugadores · ${dbg.reason}${dbg.nearest ? ` · jugador (${dbg.nearest.x.toFixed(2)},${dbg.nearest.y.toFixed(2)}) rgb(${dbg.nearest.color.map(Math.round).join(",")})` : ""}`
+    ? `${dbg.version} · Balón ${Math.round(dbg.ballConf * 100)}%${dbg.ballPos ? ` (${dbg.ballPos.x.toFixed(2)},${dbg.ballPos.y.toFixed(2)})` : ""} · ${dbg.players} jugadores · ${dbg.reason}${dbg.nearest ? ` · jugador (${dbg.nearest.x.toFixed(2)},${dbg.nearest.y.toFixed(2)}) rgb(${dbg.nearest.color.map(Math.round).join(",")})` : ""}${dbg.colors ? ` · A ${rgbCss(dbg.colors.a)} / B ${rgbCss(dbg.colors.b)}` : ""}${dbg.sampleDt != null ? ` · Δt ${dbg.sampleDt.toFixed(1)} s` : ""}`
     : "";
-  const extra = detector.getStatus ? ` · ${detector.getStatus()}` : "";
+  const pace = detectionEnabled && video.playbackRate < 0.99 ? ` · x${video.playbackRate.toFixed(2)}` : "";
+  const extra = (detector.getStatus ? ` · ${detector.getStatus()}` : "") + pace;
   if (!detectionEnabled) {
     setStatus(`En espera${extra}`, "idle");
     toggleBtn.textContent = "Iniciar detección";
@@ -237,6 +263,8 @@ async function analyzeFrame(): Promise<void> {
   analysisCtx.drawImage(video, 0, 0, analysisCanvas.width, analysisCanvas.height);
 
   analyzing = true;
+  applyAnalysisPace();
+  const startedAt = performance.now();
   try {
     const detected = await detector.analyze({
       video,
@@ -249,6 +277,7 @@ async function analyzeFrame(): Promise<void> {
       addShot();
     }
   } finally {
+    lastInferenceMs = performance.now() - startedAt;
     analyzing = false;
     syncStatus();
   }
@@ -273,6 +302,10 @@ function setDetectionEnabled(enabled: boolean): void {
   detectionEnabled = enabled;
   if (!enabled) {
     stopLoop();
+    if (paceAdapted) {
+      video.playbackRate = 1;
+      paceAdapted = false;
+    }
   } else {
     if (detector.init) {
       void detector.init().then(() => syncStatus()).catch(() => syncStatus());
@@ -297,6 +330,7 @@ videoInput.addEventListener("change", () => {
   video.load();
   videoEmpty.classList.add("hidden");
   videoName.textContent = `Archivo: ${file.name}`;
+  lastInferenceMs = 0;
   resetCounter();
   setDetectionEnabled(false);
   setStatus("Video cargado", "idle");
@@ -325,6 +359,7 @@ video.addEventListener("seeked", () => {
   // Restart the analysis loop after a seek/loop wrap: the rAF chain stops
   // when the video reports ended/paused at the wrap point and no 'play'
   // event fires afterwards.
+  detector.onSeek?.(video.currentTime);
   if (detectionEnabled && !video.paused && !video.ended) {
     lastAnalysisTime = -1;
     startLoop();
@@ -344,13 +379,12 @@ resetBtn.addEventListener("click", () => {
 sensitivityInput.addEventListener("input", () => {
   const value = Number(sensitivityInput.value);
   sensitivityValue.textContent = value.toFixed(1);
-  detector = createDetector({ sensitivity: value });
-  if (manualTeamColors) {
-    detector.setTeamColors?.(manualTeamColors[0], manualTeamColors[1]);
-  }
-  if (detectionEnabled && detector.init) {
-    void detector.init().then(() => syncStatus()).catch(() => syncStatus());
-  }
+  detector.setSensitivity?.(value);
+  syncStatus();
+});
+
+adaptSpeedInput.addEventListener("change", () => {
+  applyAnalysisPace();
   syncStatus();
 });
 
